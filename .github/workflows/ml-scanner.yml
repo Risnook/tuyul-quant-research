@@ -1,0 +1,41 @@
+name: TUYUL ML Screener V1
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: Max pools to investigate (1-6)
+        type: choice
+        options: ['1','2','3','4','5','6']
+        default: '4'
+      pools:
+        description: Optional comma-separated pool addresses, not mint addresses
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: tuyul-ml-manual
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Unit tests
+        run: python -m unittest discover -s ml_scanner -p 'test_*.py' -v
+      - name: Manual research scan
+        env:
+          LIMIT: ${{ inputs.limit }}
+          POOLS: ${{ inputs.pools }}
+        run: python -m ml_scanner.scanner --limit "$LIMIT" --pools "$POOLS"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tuyul-ml-screening
+          path: ml_scanner_out/
+          retention-days: 3
+          if-no-files-found: warn
