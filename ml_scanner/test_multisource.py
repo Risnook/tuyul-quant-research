@@ -49,7 +49,10 @@ class TestMulti(unittest.TestCase):
     def test_rank_cap_proxy_not_gate(self):
         p={"dex":"pumpswap","discovery_quote_reserve_proxy":100,"discovery_volume5m_usd":20000,"discovery_buy5m":25,"discovery_sell5m":20}
         q=dict(p,discovery_buy5m=200)
-        self.assertGreater(rank(p),rank(q))
+        self.assertGreater(legacy_rank(p),legacy_rank(q))
+        self.assertEqual(reversal_rank(p)["rank_components"]["flow_coverage_proxy"],5)
+        self.assertEqual(reversal_rank(q)["rank_components"]["flow_coverage_proxy"],0)
+        self.assertGreater(rank(q),rank(p)) # Buyer share can outweigh the soft coverage bonus.
     def test_mint_proxy_identity(self):
         mint="1"*32
         p={"ca":mint,"pool":canonical_pool(mint)}
