@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from ml_scanner import scanner as core
+from ml_scanner import entry_timing as timing
 
 DEX="https://api.dexscreener.com"
 GECKO=core.ROOT
@@ -66,7 +67,7 @@ class Client:
         time.sleep(delay)
         self.last=time.monotonic()
         self.calls+=1
-        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.5"}
+        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.6"}
         if payload is not None:
             headers["Content-Type"]="application/json"
         try:
@@ -214,12 +215,13 @@ def pump_bars(body,p,end):
             rows.append([x[0]//1000,*x[1:6]])
     return rows
 
-def read_bars(gecko,pump,p,end,row):
+def read_bars(gecko,pump,p,end,row,observed=None):
     path="/pools/"+p["pool"]+"/ohlcv/minute"
     params={"aggregate":1,"limit":60,"currency":"token","token":"base","before_timestamp":end,"include_empty_intervals":"false"}
     try:
         c=gecko.call(path,params=params,ttl=30)
         bars=c["data"]["attributes"]["ohlcv_list"]
+        if observed is not None:observed["bars"]=bars
         dd=core.candle_features(bars,end,time.time())
         row["candle_source"]="GECKO"
         return bars,dd
@@ -495,13 +497,27 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
     rows=[]
     full=0
     chart=0
+    # Reallocate the existing Gecko budget, not add requests. Keep up to six
+    # calls and 180s of the existing deadline for at most three final refreshes.
+    total_budget=gecko.budget
+    refresh_count=min(3,len(selected),max(0,(total_budget-gecko.calls-1)//2))
+    gecko.budget=total_budget-2*refresh_count
+    scan_deadline=gecko.deadline-(180 if refresh_count else 0)
     for p in selected:
         row=dict(p,level="NOT_CHECKED",status="WAIT",reason="not checked",stage="NOT_CHECKED",
-                 parent_gates="NOT_CHECKED",live_trading="OFF")
+                 parent_gates="NOT_CHECKED",live_trading="OFF",timing_phase="NOT_CHECKED",
+                 timing_status="WAIT",timing_reason="NOT_CHECKED")
         rows.append(row)
+        if time.monotonic()+45>=scan_deadline:
+            row["reason"]="reserved final refresh time"
+            continue
+        if gecko.calls>=gecko.budget:
+            row["reason"]="reserved final refresh request budget"
+            continue
         if full>=limit or gecko.blocked or rpc.blocked:
             row["reason"]="provider stopped or full check budget reached"
             continue
+        observed={}
         try:
             # Reserve first to avoid candle/flow requests on unsupported or low-vault pools.
             row["stage"]="RESERVE"
@@ -513,8 +529,9 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
             path="/pools/"+p["pool"]
             chart+=1
             row["stage"]="CHART"
-            bars,dd=read_bars(gecko,pump,dict(p,**{"reserve_program":row["reserve_program"]}),end,row)
+            bars,dd=read_bars(gecko,pump,dict(p,**{"reserve_program":row["reserve_program"]}),end,row,observed)
             row.update(pullback15m=dd,window_end_utc=core.utc(end))
+            row.update(timing.timing(bars,None,end,time.time(),p["ca"]))
             if dd<.15:
                 row.update(level="FILTER_FAIL",status="FILTER_FAIL",reason="pullback")
                 continue
@@ -522,12 +539,14 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
             row["stage"]="FULL"
             t=gecko.call(path+"/trades",params={"trade_volume_in_usd_greater_than":0},ttl=5)["data"]
             now=time.time()
+            row.update(timing.timing(bars,t,end,now,p["ca"]))
             if now-core.timestamp(row["reserve_retrieved_utc"])>120:
                 raise Invalid("reserve retrieval too old for signal")
             row.update(core.features(bars,t,end,now,p["ca"],row["reserve_sol"]))
             row["retrieved_utc"]=core.utc(now)
             row["level"],row["reason"]=core.classify(row)
             row["status"]="WATCH_PROVISIONAL" if row["level"].startswith("V") else "FILTER_FAIL"
+            timing.anchor_evidence(row,bars,end)
         except RateStop as e:
             row["reason"]=str(e)
             errors.append(str(e))
@@ -535,16 +554,58 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
             continue
         except Exception as e:
             row["reason"]=str(e)
+            if "bars" in observed and row["timing_phase"]=="NOT_CHECKED":
+                row.update(timing.timing(observed["bars"],None,end,time.time(),p["ca"]))
     # Explicitly represent unattempted selections after a provider stop.
     for p in selected[len(rows):]:
         rows.append(dict(p,level="NOT_CHECKED",status="WAIT",stage="NOT_CHECKED",reason="provider stopped",parent_gates="NOT_CHECKED",live_trading="OFF"))
+    # Timing is a distinct observation lane, including ML pullback failures.
+    # The original ML result is never overwritten by final diagnostic refresh.
+    gecko.budget=total_budget
+    eligible=[x for x in rows if x.get("reason")!="reserve" and x.get("activity_state")!="INACTIVE_PROXY"]
+    priority=sorted(eligible,key=timing.refresh_priority,reverse=True)
+    refresh_attempts=0
+    refresh_success=0
+    for row in priority[:refresh_count]:
+        if gecko.blocked or gecko.budget-gecko.calls<2 or time.monotonic()+45>=gecko.deadline:
+            row["timing_refresh"]="NOT_CHECKED_BUDGET_OR_PROVIDER"
+            continue
+        refresh_attempts+=1
+        row["timing_refresh"]="ATTEMPTED"
+        end=int((time.time()-75)//60)*60
+        path="/pools/"+row["pool"]
+        try:
+            params={"aggregate":1,"limit":60,"currency":"token","token":"base",
+                    "before_timestamp":end,"include_empty_intervals":"false"}
+            candles=gecko.call(path+"/ohlcv/minute",params=params,ttl=0)["data"]["attributes"]["ohlcv_list"]
+            timing.check_anchor(row,candles,end)
+            # Save partial structure before the second request in case it fails.
+            row.update(timing.timing(candles,None,end,time.time(),row["ca"]))
+            trades=gecko.call(path+"/trades",params={"trade_volume_in_usd_greater_than":0},ttl=0)["data"]
+            row.update(timing.timing(candles,trades,end,time.time(),row["ca"]))
+            row["timing_refresh"]="FETCHED"
+            refresh_success+=1
+        except Exception as e:
+            row["timing_refresh"]="INCOMPLETE"
+            row["timing_reason"]=str(e)
+            errors.append("entry timing "+row["pool"]+": "+str(e))
     now=time.time()
+    for row in rows:
+        row.setdefault("timing_phase","NOT_CHECKED")
+        row.setdefault("timing_reason","NOT_CHECKED")
+        row.setdefault("timing_refresh","NOT_CHECKED")
+        row.setdefault("entry_formula_status","WAIT_NO_VERIFIED_ANCHOR")
+        timing.mark_freshness(row,now)
+        # Retain historical phase in the audit, but never present stale phase as current.
+        row["timing_current_phase"]=row["timing_phase"] if row["timing_freshness"]=="WITHIN_240S" else "NOT_CHECKED"
+    watchlist=sorted(eligible,key=lambda r:(r["timing_freshness"]=="WITHIN_240S",
+        timing.PHASE_ORDER.get(r["timing_current_phase"],0),timing.refresh_priority(r)),reverse=True)[:10]
     matches=[x for x in rows if x["status"]=="WATCH_PROVISIONAL"]
     for x in matches:
         x["snapshot_age_at_finish_sec"]=round(now-core.timestamp(x["window_end_utc"]),1)
         x["freshness_at_finish"]="WITHIN_240S" if x["snapshot_age_at_finish_sec"]<=240 else "STALE_RECHECK"
     matches.sort(key=lambda x:(x["freshness_at_finish"]=="WITHIN_240S",x["level"]=="V3_STRICT",x["volume_sol5m"]),reverse=True)
-    report={"version":"1.5","source":[DEX,GECKO,RPC,PUMPDATA],"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
+    report={"version":"1.6","source":[DEX,GECKO,RPC,PUMPDATA],"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
             "raw_discovery":raw,"seed_mints":seeds,"unique_pools":len(pools),"unique_mints":len({p["ca"] for p in pools.values()}),
             "selected":len(selected),"ranked_mints":len(ranking_audit),"ranking_audit":ranking_audit,
             "discovery_source_coverage":source_coverage,
@@ -553,6 +614,11 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
                 "chart_or_full":dict(Counter(p["pair_age_bucket"] for p in rows if p["stage"] in ("CHART","FULL"))),
                 "full":dict(Counter(p["pair_age_bucket"] for p in rows if p["stage"]=="FULL"))},
             "activity_proxy_coverage":dict(Counter(p["activity_state"] for p in ranking_audit)),
+            "entry_timing":{"phase_counts":dict(Counter(p["timing_current_phase"] for p in rows)),
+                "refresh_attempts":refresh_attempts,"refresh_fetched":refresh_success,
+                "reserved_gecko_calls":2*refresh_count,"gecko_total_budget":total_budget,
+                "watchlist":[{k:v for k,v in p.items() if k.startswith("timing_") or k.startswith("anchor_") or k in ("name","ca","pool","chart","level","status","reason","entry_formula_status","liquidity_usd","market_cap_usd","discovery_volume5m_usd")} for p in watchlist],
+                "smart_proxy":"UNAVAILABLE","parent_gates":"NOT_CHECKED","paper_signals":0},
             "ranking_lanes":{lane:{"selected":sum(p["rank_lane"]==lane for p in selected),
                 "chart_or_full":sum(x.get("rank_lane")==lane and x["stage"] in ("CHART","FULL") for x in rows),
                 "full":sum(x.get("rank_lane")==lane and x["stage"]=="FULL" for x in rows),
