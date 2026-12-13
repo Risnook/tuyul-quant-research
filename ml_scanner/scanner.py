@@ -198,7 +198,7 @@ class API:
 
 def safe_volume(p):
     try:
-        return num(p["discovery_volume5m_usd"])
+        return num(p.get("discovery_volume5m_usd"))
     except Invalid:
         return -1
 
