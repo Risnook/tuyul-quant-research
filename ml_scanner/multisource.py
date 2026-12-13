@@ -66,7 +66,7 @@ class Client:
         time.sleep(delay)
         self.last=time.monotonic()
         self.calls+=1
-        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.4"}
+        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.5"}
         if payload is not None:
             headers["Content-Type"]="application/json"
         try:
@@ -184,15 +184,16 @@ def extra_discovery(pump,errors):
     seeds=[]
     now=time.time()
     today=dt.datetime.fromtimestamp(now,dt.timezone.utc).date()
-    for i in range(3):
+    # Historical date samples, not an age cutoff or complete market archive.
+    for i in (0,1,2,7,30,90,365):
         day=(today-dt.timedelta(days=i)).isoformat()
         try:
             data=pump.call("/graduations/"+day+".json",ttl=60)
-            seeds.extend(graduation_seeds(data,day,now))
+            seeds.append(graduation_seeds(data,day,now))
         except Exception as e:
             errors.append("PumpData graduations "+day+": "+str(e))
             if pump.blocked:break
-    return list(dict.fromkeys(seeds))
+    return interleave_seeds(seeds,sum(map(len,seeds)))
 
 def pump_bars(body,p,end):
     # A mint-wide series is permitted only for canonical PumpSwap pool; require
@@ -240,8 +241,95 @@ def read_bars(gecko,pump,p,end,row):
         row["candle_source"]="PUMPDATA_MINT_PROXY"
         raise Invalid("mint-wide candle proxy not pool-equivalent; WAIT")
 
-def discover(dex,cap,supplied,extra_mints,errors):
+def interleave_seeds(groups,cap):
+    """Round-robin source lists; duplicate mints do not consume capacity."""
+    iters=[iter(dict.fromkeys(g)) for g in groups]
+    seen=set()
+    result=[]
+    while iters and len(result)<cap:
+        remaining=[]
+        for it in iters:
+            for mint in it:
+                if mint not in seen:
+                    seen.add(mint)
+                    result.append(mint)
+                    remaining.append(it)
+                    break
+            if len(result)>=cap:break
+        iters=remaining
+    return result
+
+def pair_age_bucket(p,now):
+    """Pair creation age proxy; not token age or first trade."""
+    try:stamp=core.num(p.get("pair_created_ms"))/1000
+    except Invalid:return "UNKNOWN"
+    if stamp<=0 or stamp>now:return "UNKNOWN"
+    days=(now-stamp)/86400
+    return "LT_1D" if days<1 else "1_7D" if days<7 else "7_30D" if days<30 else "GE_30D"
+
+def activity_state(p):
+    """Rolling discovery proxy, not closed-window ML evidence."""
+    def value(key):
+        try:
+            v=core.num(p.get(key))
+            return v if v>=0 else None
+        except Invalid:return None
+    v,b,s=(value(k) for k in ("discovery_volume5m_usd","discovery_buy5m","discovery_sell5m"))
+    if v==0 or (b is not None and s is not None and b+s==0):return "INACTIVE_PROXY"
+    if v is None or b is None or s is None:return "UNKNOWN"
+    return "ACTIVE_PROXY"
+
+def diversified_ranked(rows,n):
+    """Active age buckets first; unknown activity is fallback, not PASS."""
+    output=[]
+    for state in ("ACTIVE_PROXY","UNKNOWN"):
+        groups={}
+        for p in rows:
+            if p["activity_state"]==state:
+                groups.setdefault(p["pair_age_bucket"],[]).append(p)
+        while groups and len(output)<n:
+            keys=sorted(groups,key=lambda k:(rank(groups[k][0]),k),reverse=True)
+            for k in keys:
+                output.append(groups[k].pop(0))
+                if not groups[k]:del groups[k]
+                if len(output)>=n:break
+        if len(output)>=n:break
+    return output
+
+def gecko_discovery(gecko,errors):
+    """Bounded public active-pool seeds; validate orientation via DEX later."""
+    groups={}
+    for path,params,label in (
+        ("/trending_pools",{"duration":"1h","page":1},"GECKO_TRENDING_1H"),
+        ("/trending_pools",{"duration":"24h","page":1},"GECKO_TRENDING_24H"),
+        ("/pools",{"sort":"h24_volume_usd_desc","page":1},"GECKO_TOP_VOLUME"),
+        ("/pools",{"sort":"h24_tx_count_desc","page":1},"GECKO_TOP_TX"),
+    ):
+        if gecko.blocked:break
+        try:
+            rows=gecko.call(path,params=params,ttl=60)["data"]
+            if not isinstance(rows,list):raise Invalid("invalid pool list")
+            group=[]
+            for x in rows:
+                try:
+                    rel=x["relationships"]
+                    base=rel["base_token"]["data"]["id"]
+                    quote=rel["quote_token"]["data"]["id"]
+                    if not base.startswith("solana_") or quote!="solana_"+core.SOL:continue
+                    mint=base[len("solana_"):]
+                    if core.address(mint) and mint!=core.SOL:group.append(mint)
+                except (KeyError,TypeError,AttributeError):continue
+            groups[label]=list(dict.fromkeys(group))
+        except Exception as e:
+            errors.append(label+": "+str(e))
+            if gecko.blocked:break
+    return groups
+
+def discover(dex,cap,supplied,extra_mints,errors,manual_mints=None,source_groups=None,coverage=None):
     seeds=list(dict.fromkeys(extra_mints))
+    manual_mints=list(dict.fromkeys(manual_mints or []))[:cap]
+    groups={"PUMPDATA_GRADUATION_SAMPLES":seeds}
+    groups.update(source_groups or {})
     pairs=[]
     if supplied:
         for group in chunks(supplied,30):
@@ -256,11 +344,26 @@ def discover(dex,cap,supplied,extra_mints,errors):
             try:
                 r=dex.call(path,ttl=60)
                 if not isinstance(r,list):raise Invalid("seed response not list")
-                seeds.extend(x.get("tokenAddress") for x in r if x.get("chainId")=="solana" and core.address(x.get("tokenAddress")))
+                groups["DEX_"+path]=[x.get("tokenAddress") for x in r if x.get("chainId")=="solana" and core.address(x.get("tokenAddress"))]
             except Exception as e:
                 errors.append("DEX seeds: "+str(e))
                 if dex.blocked:break
-        seeds=list(dict.fromkeys(seeds))[:cap]
+        # Fetch bounded search before applying the seed cap, not only if underfilled.
+        for q in ("SOL","pump","meme"):
+            if dex.blocked:break
+            try:
+                r=dex.call("/latest/dex/search",params={"q":q},ttl=30)
+                group=[]
+                for item in r.get("pairs") or []:
+                    try:group.append(dex_pair(item)["ca"])
+                    except (Invalid,KeyError,TypeError):continue
+                groups["DEX_SEARCH_"+q]=group
+            except Exception as e:
+                errors.append("DEX search: "+str(e))
+                if dex.blocked:break
+        chosen=set(manual_mints)
+        seeds=manual_mints+interleave_seeds([[m for m in g if m not in chosen] for g in groups.values()],cap-len(manual_mints))
+        if manual_mints:groups["MANUAL_MINTS"]=manual_mints
         for group in chunks(seeds,30):
             try:
                 r=dex.call("/tokens/v1/solana/"+",".join(group),ttl=20)
@@ -268,15 +371,6 @@ def discover(dex,cap,supplied,extra_mints,errors):
                 pairs.extend(x for x in r if (x.get("baseToken") or {}).get("address") in group)
             except Exception as e:
                 errors.append("DEX batch: "+str(e))
-                if dex.blocked:break
-        # Bounded public search supplements promotional feeds; not all-market enumeration.
-        for q in ("SOL","pump","meme"):
-            if len(pairs)>=cap or dex.blocked:break
-            try:
-                r=dex.call("/latest/dex/search",params={"q":q},ttl=30)
-                pairs.extend(r.get("pairs") or [])
-            except Exception as e:
-                errors.append("DEX search: "+str(e))
                 if dex.blocked:break
     pools={}
     raw=0
@@ -288,6 +382,13 @@ def discover(dex,cap,supplied,extra_mints,errors):
             pools[p["pool"]]=p
         except (Invalid,KeyError,TypeError):
             continue
+    if coverage is not None:
+        selected_seeds=set(seeds)
+        discovered={p["ca"] for p in pools.values()}
+        coverage.update({label:{"available_unique":len(set(g)),
+            "selected_unique":len(set(g)&selected_seeds),
+            "discovered_unique":len(set(g)&discovered)} for label,g in groups.items()})
+        if supplied:coverage["MANUAL_POOLS"]={"requested":len(set(supplied)),"discovered":len(pools)}
     return pools,raw,len(seeds)
 
 def legacy_rank(p):
@@ -351,19 +452,22 @@ def shortlist(pools,limit,manual=False):
     # One representative per mint. Keep all discovery scores for audit.
     ranked=[]
     seen=set()
-    for p in sorted(pools.values(),key=lambda x:(rank(x),x["pool"]),reverse=True):
+    now=time.time()
+    state_order={"ACTIVE_PROXY":2,"UNKNOWN":1,"INACTIVE_PROXY":0}
+    for p in sorted(pools.values(),key=lambda x:(state_order[activity_state(x)],rank(x),x["pool"]),reverse=True):
         if p["ca"] in seen:continue
         seen.add(p["ca"])
-        ranked.append(dict(p,**reversal_rank(p)))
+        ranked.append(dict(p,**reversal_rank(p),activity_state=activity_state(p),pair_age_bucket=pair_age_bucket(p,now)))
     if manual:
         picked=[dict(p,rank_lane="MANUAL") for p in ranked[:limit]]
     else:
         # Hold 20% of slots for old ranking as a coverage/control lane.
-        n=min(limit,len(ranked))
+        eligible=[p for p in ranked if p["activity_state"]!="INACTIVE_PROXY"]
+        n=min(limit,len(eligible))
         control_n=n//5
-        primary=ranked[:n-control_n]
+        primary=diversified_ranked(eligible,n-control_n)
         used={p["ca"] for p in primary}
-        control=sorted((p for p in ranked if p["ca"] not in used),key=lambda x:(legacy_rank(x),x["pool"]),reverse=True)[:control_n]
+        control=sorted((p for p in eligible if p["ca"] not in used),key=lambda x:(state_order[x["activity_state"]],legacy_rank(x),x["pool"]),reverse=True)[:control_n]
         picked=[]
         for i,p in enumerate(primary):
             picked.append(dict(p,rank_lane="REVERSAL"))
@@ -372,20 +476,21 @@ def shortlist(pools,limit,manual=False):
         picked.extend(dict(p,rank_lane="LEGACY_CONTROL") for p in control)
     lanes={p["ca"]:p["rank_lane"] for p in picked}
     audit=[dict(p,rank_position=i+1,rank_lane=lanes.get(p["ca"],"NOT_SELECTED"),
-                rank_status="SELECTED" if p["ca"] in lanes else "NOT_CHECKED") for i,p in enumerate(ranked)]
+                rank_status="SELECTED" if p["ca"] in lanes else "NOT_CHECKED",
+                rank_reason="INACTIVE_PROXY" if p["activity_state"]=="INACTIVE_PROXY" and p["ca"] not in lanes else None) for i,p in enumerate(ranked)]
     return picked,audit
 
 def clients(chart_limit,limit,minutes=12):
     end=time.monotonic()+minutes*60
-    return (Client(DEX,1.2,42,end),Client(GECKO,16,chart_limit+limit,end),Client(RPC,1.5,2*chart_limit+4,end),Client(PUMPDATA,12,12,end))
+    return (Client(DEX,1.2,42,end),Client(GECKO,16,chart_limit+limit+4,end),Client(RPC,1.5,2*chart_limit+4,end),Client(PUMPDATA,12,12,end))
 
 def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
     dex,gecko,rpc,pump=clients(chart_limit,limit)
     errors=[]
-    seed_list=list(extra_mints or [])
-    if not supplied:
-        seed_list.extend(extra_discovery(pump,errors))
-    pools,raw,seeds=discover(dex,cap,supplied or [],seed_list,errors)
+    seed_list=extra_discovery(pump,errors) if not supplied else []
+    source_groups=gecko_discovery(gecko,errors) if not supplied else {}
+    source_coverage={}
+    pools,raw,seeds=discover(dex,cap,supplied or [],seed_list,errors,manual_mints=extra_mints,source_groups=source_groups,coverage=source_coverage)
     selected,ranking_audit=shortlist(pools,chart_limit,manual=bool(supplied))
     rows=[]
     full=0
@@ -439,9 +544,15 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
         x["snapshot_age_at_finish_sec"]=round(now-core.timestamp(x["window_end_utc"]),1)
         x["freshness_at_finish"]="WITHIN_240S" if x["snapshot_age_at_finish_sec"]<=240 else "STALE_RECHECK"
     matches.sort(key=lambda x:(x["freshness_at_finish"]=="WITHIN_240S",x["level"]=="V3_STRICT",x["volume_sol5m"]),reverse=True)
-    report={"version":"1.4","source":[DEX,GECKO,RPC,PUMPDATA],"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
+    report={"version":"1.5","source":[DEX,GECKO,RPC,PUMPDATA],"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
             "raw_discovery":raw,"seed_mints":seeds,"unique_pools":len(pools),"unique_mints":len({p["ca"] for p in pools.values()}),
             "selected":len(selected),"ranked_mints":len(ranking_audit),"ranking_audit":ranking_audit,
+            "discovery_source_coverage":source_coverage,
+            "age_proxy_coverage":{"discovery":dict(Counter(p["pair_age_bucket"] for p in ranking_audit)),
+                "selected":dict(Counter(p["pair_age_bucket"] for p in selected)),
+                "chart_or_full":dict(Counter(p["pair_age_bucket"] for p in rows if p["stage"] in ("CHART","FULL"))),
+                "full":dict(Counter(p["pair_age_bucket"] for p in rows if p["stage"]=="FULL"))},
+            "activity_proxy_coverage":dict(Counter(p["activity_state"] for p in ranking_audit)),
             "ranking_lanes":{lane:{"selected":sum(p["rank_lane"]==lane for p in selected),
                 "chart_or_full":sum(x.get("rank_lane")==lane and x["stage"] in ("CHART","FULL") for x in rows),
                 "full":sum(x.get("rank_lane")==lane and x["stage"]=="FULL" for x in rows),
