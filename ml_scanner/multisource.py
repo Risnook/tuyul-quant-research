@@ -571,7 +571,11 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
             row["timing_refresh"]="NOT_CHECKED_BUDGET_OR_PROVIDER"
             continue
         refresh_attempts+=1
-        row["timing_refresh"]="ATTEMPTED"
+        # Clear old diagnostic fields before refreshing; do not mix snapshots.
+        for key in list(row):
+            if key.startswith("timing_"):del row[key]
+        row.update(timing_refresh="ATTEMPTED",timing_phase="NOT_CHECKED",
+                   timing_status="WAIT",timing_reason="REFRESH_PENDING")
         end=int((time.time()-75)//60)*60
         path="/pools/"+row["pool"]
         try:
