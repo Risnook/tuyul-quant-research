@@ -1,0 +1,30 @@
+{
+  "rows": 1033011,
+  "raw_mints": 28721,
+  "corpus_mints": 97046,
+  "corpus_without_bars": 74430,
+  "duplicate_keys_rows": 0,
+  "bad_price": 0,
+  "bad_flow": 0,
+  "bad_key": 0,
+  "missing_or_invalid": 0,
+  "raw_first": "2026-09-14 02:58:00+00:00",
+  "raw_last": "2026-09-21 09:10:00+00:00",
+  "skill_lengths": {
+    "11.0": 538186
+  },
+  "stats_rows": 5311232,
+  "stats_in_range": 145760,
+  "clean": 1033011,
+  "mints": 28721,
+  "gaps": 377142,
+  "missing_minutes_between_observations": 77564376,
+  "pool_switch": 562,
+  "segments": 405970,
+  "no_grad": 112136,
+  "mcap": 184768,
+  "liquidity": 184752,
+  "smart": 538186,
+  "wash": 539481,
+  "insider": 539481
+}

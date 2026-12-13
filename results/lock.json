@@ -1,0 +1,82 @@
+{
+  "bounds": [
+    29822578,
+    29823363,
+    29824146,
+    29831467,
+    29832249,
+    29833031
+  ],
+  "hybrid": [
+    "ema",
+    "vwap"
+  ],
+  "locked": [
+    [
+      "Hybrid train",
+      1,
+      "bracket",
+      4
+    ],
+    [
+      "Breakout Retest",
+      3,
+      "bracket",
+      4
+    ],
+    [
+      "Smart Money Pullback proxy",
+      1,
+      "bracket",
+      4
+    ],
+    [
+      "Hybrid flow",
+      1,
+      "bracket",
+      4
+    ],
+    [
+      "Volume Absorption",
+      3,
+      "bracket",
+      4
+    ],
+    [
+      "Early Pullback",
+      1,
+      "bracket",
+      4
+    ],
+    [
+      "Adaptive Pullback",
+      3,
+      "time5",
+      4
+    ],
+    [
+      "Liquidity Sweep and Reclaim",
+      3,
+      "time5",
+      4
+    ],
+    [
+      "Reversal Confirmation",
+      3,
+      "time5",
+      4
+    ],
+    [
+      "All pullbacks",
+      3,
+      "time5",
+      4
+    ],
+    [
+      "Pullback V2",
+      1,
+      "time5",
+      4
+    ]
+  ]
+}

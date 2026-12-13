@@ -1,5 +1,7 @@
 # TUYUL Quant Research Engine V1
 
+[Baca kesimpulan dan analisis](results/INSIGHTS.md) · [Ranking dan grafik](results/REPORT.md) · [Jurnal holdout](results/journal.csv) · [Run terverifikasi](https://github.com/Risnook/tuyul-quant-research/actions/runs/49052677055)
+
 Riset offline pullback meme coin Solana. Semua posisi, saldo, fee, dan hasil jual di sini merupakan simulasi. Tidak ada signer, API trading, pengiriman order, pemicu terjadwal atau perubahan pada collector lain.
 
 ## Cara menjalankan ulang
