@@ -8,6 +8,12 @@ from sklearn.tree import DecisionTreeClassifier, export_text
 from universal_research.engine import aggregate
 from entry_exit_research import engine as v1
 from entry_exit_research_v2 import engine as v2
+from entry_exit_research_v3 import paper_risk as risk
+
+def robust(d,key,delay=0):
+    m=v2.robust(d,key,delay)
+    m.update(risk.portfolio(d,key,delay))
+    return m
 
 OUT=Path("entry_exit_v3_out")
 FRAMES=(1,5,15,60)
@@ -187,8 +193,8 @@ def research(e):
                 variants.extend((q,mdl) for q in (.5,.65,.8))
             for q,mdl in variants:
                 d=v if mdl is None or v.empty else v[mdl.predict_proba(matrix(v))[:,1]>=q]
-                m=v2.robust(d,key);score=m["pessimistic_net"]-(m["net_per_1usd"]-m["net_without_top_win"])
-                passed=v2.passes(m) and score>0 and m["paper_realized_dd"]<=.10 and m["paper_worst_case_equity"]>=9
+                m=robust(d,key);score=m["pessimistic_net"]-(m["net_per_1usd"]-m["net_without_top_win"])
+                passed=v2.passes(m) and score>0 and m["paper_realized_dd"]<=.10 and m["paper_worst_case_equity"]>=risk.CAPITAL*.90
                 validation.append(dict(cohort=cohort,method=method,policy=p,threshold=q,score=score,passed=passed,**m))
                 if passed:winners.append((score,m["closed"],method,p,q,mdl))
         # All fixed TP50/SL10 baselines, including zeros, are descriptive only.
@@ -198,7 +204,7 @@ def research(e):
             if mdl is not None and len(t):t=t[mdl.predict_proba(matrix(t))[:,1]>=q]
             for cost,delay in stress:
                 key=f"{p}|{cost}|{delay}"
-                hold.append(dict(cohort=cohort,method=method,policy=p,threshold=q,label=label,cost=cost,delay=delay,**v2.robust(t,key,delay)))
+                hold.append(dict(cohort=cohort,method=method,policy=p,threshold=q,label=label,cost=cost,delay=delay,**robust(t,key,delay)))
         for method in fixed:evaluate(method,"tp50_sl10",0,None,"FIXED_BASELINE",[(.05,0)])
         # Prespecified stress for all standalone patterns and seller combinations, plus original baseline.
         for method in ["V1:seller_exhaustion"]+[f"PA:{k}:{p}:{m}" for k,p,m in NEW_CONFIGS if m in ("alone","seller")]:
@@ -224,7 +230,7 @@ def main():
     old,combo=legacy_frames(b,f)
     # Keep common outcome columns and all original features; no policy data fabricated.
     e=pd.concat([old,combo,pa],ignore_index=True,sort=False)
-    audit.update(cohort_signals=counts,price_action_configs=len(NEW_CONFIGS),v1_methods=len(v1.ENTRIES),
+    audit.update(paper_risk=risk.settings(),cohort_signals=counts,price_action_configs=len(NEW_CONFIGS),v1_methods=len(v1.ENTRIES),
         v2_configs=len(v2.CONFIGS),rows=len(e),price_action_rows=len(pa),bounds=BOUNDS,
         actual_executable_trades=0,validation="NOT_VALIDATED",holdout="reused exploratory",
         limitations="Historical smart proxy, no actual quotes, safety checks, independent holdout or MTM DD; no fixed age/holding. Outcomes unknown separate.")
