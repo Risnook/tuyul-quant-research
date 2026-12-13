@@ -1,0 +1,75 @@
+name: Adaptive Pullback V3
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tuyul-adaptive-v3
+  cancel-in-progress: false
+jobs:
+  adaptive:
+    if: github.repository == 'Risnook/tuyul-quant-research' && github.event.repository.private && github.ref == 'refs/heads/research/pullback-adaptive-v3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          mkdir -p out data
+          python -m pip install -q -r requirements.txt
+          python -m pip freeze > out/environment.txt
+          git rev-parse HEAD > out/commit.txt
+      - uses: actions/cache/restore@v4
+        id: raw
+        with:
+          key: core-90e6f02-v1
+          path: data
+      - if: steps.raw.outputs.cache-hit != 'true'
+        run: |
+          docker pull postgres:18-bookworm
+          chmod +x pg-read
+          PG_RESTORE=./pg-read python -u ingest.py
+      - if: steps.raw.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: core-90e6f02-v1
+          path: data
+      - uses: actions/cache/restore@v4
+        id: extra
+        with:
+          key: stats-90e6f02-v1
+          path: |
+            data/token_stats
+            data/replay_hours
+            data/mature_days
+            data/extra.json
+      - if: steps.extra.outputs.cache-hit != 'true'
+        run: |
+          docker pull postgres:18-bookworm
+          chmod +x pg-read
+          EXTRA=1 PG_RESTORE=./pg-read python -u ingest.py
+      - if: steps.extra.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: stats-90e6f02-v1
+          path: |
+            data/token_stats
+            data/replay_hours
+            data/mature_days
+            data/extra.json
+      - run: cp data/*.json out/
+      - name: Test and replay all available history
+        run: |
+          python -m unittest -v
+          python -u adaptive_pullback.py
+          cat out/V3.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adaptive-pullback-v3
+          path: out/
+          retention-days: 2
