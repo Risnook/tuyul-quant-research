@@ -1,0 +1,53 @@
+name: TUYUL V1
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run mode
+        required: true
+        default: pilot
+        type: choice
+        options: [pilot, research]
+permissions:
+  contents: read
+concurrency:
+  group: tuyul-research
+  cancel-in-progress: false
+jobs:
+  offline:
+    if: github.repository == 'Risnook/tuyul-quant-research' && github.event.repository.private && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          mkdir -p out data
+          python -m pip install -q -r requirements.txt
+          python -m pip freeze > out/environment.txt
+          git rev-parse HEAD > out/commit.txt
+      - uses: actions/cache/restore@v4
+        id: raw
+        with:
+          key: core-90e6f02-v1
+          path: data
+      - if: steps.raw.outputs.cache-hit != 'true'
+        run: python -u ingest.py
+      - if: steps.raw.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: core-90e6f02-v1
+          path: data
+      - run: cp data/*.json out/
+      - if: inputs.mode == 'research'
+        run: python -u research.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuyul
+          path: out/
+          retention-days: 1
