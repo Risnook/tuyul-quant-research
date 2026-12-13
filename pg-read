@@ -1,0 +1,2 @@
+#!/bin/bash
+exec docker run --rm --network none --read-only --cap-drop ALL --user 65534:65534 -v "$PWD/fly_trader_core.dump:/fly_trader_core.dump:ro" --entrypoint pg_restore postgres:18-bookworm "$@"

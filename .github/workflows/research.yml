@@ -36,7 +36,10 @@ jobs:
           key: core-90e6f02-v1
           path: data
       - if: steps.raw.outputs.cache-hit != 'true'
-        run: python -u ingest.py
+        run: |
+          docker pull postgres:18-bookworm
+          chmod +x pg-read
+          PG_RESTORE=./pg-read python -u ingest.py
       - if: steps.raw.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:

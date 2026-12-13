@@ -1,5 +1,5 @@
 """Treat pg_dump as untrusted data. Never run SQL from the dump."""
-import glob, hashlib, json, re, shutil, subprocess as sp
+import os, hashlib, json, re, shutil, subprocess as sp
 from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -8,8 +8,8 @@ SOURCE = "bryceweiner/fly-trader-seed"
 REV = "90e6f020d2d16ba28d6e1aeb7ebdd889f43ebb07"
 FILE = "fly_trader_core.dump"
 ROOT = Path("data")
-PG = max(glob.glob("/usr/lib/postgresql/*/bin/pg_restore") or ["pg_restore"],
-         key=lambda s: int(s.split("/")[-3]) if "/" in s else 0)
+PG = os.environ.get("PG_RESTORE","pg_restore")
+EXPECTED = "f2e7f0f8d5b80c6d57e3a2053c5e2ee8e6be4106a959481e375d8154b4d43cfa"
 CURL = ["curl","-fsSL","--retry","3","--max-time","420","--proto","=https"]
 def manifest(name, obj):
     (ROOT / (name+".json")).write_text(json.dumps(obj,indent=2,default=str))
@@ -23,7 +23,7 @@ def download():
         item=next(f for f in json.loads(sp.check_output(CURL+[api+"/tree/"+REV])) if f["path"]==FILE)
     digest=item["lfs"].get("sha256") or item["lfs"]["oid"]
     size=item["size"]
-    assert 2e9<size<2.6e9 and shutil.disk_usage(".").free>size+4e9
+    assert digest==EXPECTED and size==2293529251 and shutil.disk_usage(".").free>size+4e9
     print("MIT",REV,size,digest,PG)
     sp.check_call(CURL+["-o",FILE,f"https://huggingface.co/datasets/{SOURCE}/resolve/{REV}/{FILE}?download=true"])
     with open(FILE,"rb") as f:
