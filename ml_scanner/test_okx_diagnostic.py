@@ -3,7 +3,7 @@ import json
 import time
 import unittest
 from email.message import Message
-from unittest.mock import Mock
+from unittest.mock import Mock, MagicMock
 from urllib.error import HTTPError, URLError
 from ml_scanner import okx_diagnostic as d
 from ml_scanner.okx_source import Client as ScannerClient, Unavailable
@@ -92,7 +92,7 @@ class DiagnosticTests(unittest.TestCase):
         for c,error in [(ScannerClient(time.monotonic()+30,(KEY,SECRET,PHRASE)),Unavailable),(WalletClient(KEY,SECRET,PHRASE),Blocked)]:
             response=Mock(status=200,headers={"Content-Type":"application/json","X-Request-ID":RID})
             response.read.return_value=b'{"code":"50000","msg":"never log"}'
-            c.opener=Mock()
+            c.opener=MagicMock()
             c.opener.open.return_value.__enter__.return_value=response
             endpoint="leaderboard/list"
             with self.assertRaises(error):
