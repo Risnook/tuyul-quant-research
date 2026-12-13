@@ -6,4 +6,6 @@ if __name__=="__main__":
     if sys.argv[-1]=="research":
         from study import run
         run(bars,audit)
+        from diagnostics import summarize
+        summarize()
 

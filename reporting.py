@@ -26,7 +26,8 @@ def render(t,examples,curves,rank,bm,audit,bounds,pair):
         ax.fill_between(x,100*(t.l[i+x]/t.o[i]-1),100*(t.h[i+x]/t.o[i]-1),color=color,alpha=.16)
         ax.axvline(0,ls='--',lw=.9,color='#52565b')
         ax.axhline(0,lw=.5,color='#52565b')
-        ax.set(title=title+'   /   '+t.mint[i]+'   /   '+str(pd.Timestamp(int(t.ts[i]),unit='m',tz='UTC'))[:16]+' UTC',
+        ax.set_title(title+'   /   '+str(pd.Timestamp(int(t.ts[i]),unit='m',tz='UTC'))[:16]+' UTC'+'\n'+t.mint[i],fontsize=10)
+        ax.set(
                ylabel='Perubahan (%)',xlabel='Menit dari open acuan')
         ax.grid(alpha=.2)
     fig.savefig(path/'examples.png',dpi=150)

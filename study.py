@@ -38,6 +38,7 @@ def run(b,audit):
     bounds=[int(x[0]) for x in np.array_split(active,5)]+[int(active[-1]+1)]
     print('Time boundaries',bounds)
     path=Path('out')
+    seen=set(b.mint[b.ts<bounds[4]])
     # Segments shorter than 15 cannot generate any strategy signal.
     b=b[b.groupby('seg').ts.transform('size')>=15].reset_index(drop=True)
     b.seg=pd.factorize(b.seg,sort=False)[0]
@@ -95,6 +96,7 @@ def run(b,audit):
         if rank==1:walk.append(dict(fold=4,start=bounds[4],end=bounds[5],**m))
         test.append(dict(rank=rank,train_net=tr[cfg]['net'],val_net=va[cfg]['net'],
                     train_n=tr[cfg]['n'],val_n=va[cfg]['n'],selection_score=quality(cfg),**m))
+        j['seen_before_holdout']=j.mint.isin(seen)
         journals.append(j)
         c['strategy']=cfg[0]
         if m['n']:curves.append(c)
