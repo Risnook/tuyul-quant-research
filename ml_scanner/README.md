@@ -1,5 +1,5 @@
-# TUYUL ML SCREENER V1.3
-Manual experimental watchlist only. Run Actions > TUYUL ML Screener V1.3.
+# TUYUL ML SCREENER V1.4
+Manual experimental watchlist only. Run Actions > TUYUL ML Screener V1.4.
 No collector change, no automated market scans, no trading or paid service.
 V2/V3 formula unchanged in scanner.py. New entry point multisource.py.
 Default 1000 unique seed mint addresses, 20 shortlist, 6 full validations, 12-minute internal deadline.
@@ -19,3 +19,14 @@ All matches WATCH_PROVISIONAL, stale matches require recheck, parent gates NOT_C
 References: https://docs.dexscreener.com/api/reference ; https://solana.com/docs/rpc/http/getaccountinfo ;
 https://github.com/pump-fun/pump-public-docs/blob/main/docs/PUMP_SWAP_README.md ;
 https://github.com/raydium-io/raydium-cp-swap/blob/master/programs/cp-swap/src/states/pool.rs
+
+## V1.4 reversal prioritization
+All unique discovered mints receive a soft 0–100 heuristic score before shortlist selection.
+Components: prior 55m compounded return correction (30), 5m recovery (20), buyer count share (15),
+rolling USD volume (15), quote reserve proxy (10), activity (5), uncapped-flow likelihood proxy (5).
+No age gate, no new hard filter. Missing fields contribute no points and are logged. Not a probability,
+not learned ML, not proof of seller exhaustion or order flow. Snapshot timestamps are retrieval only.
+80% of shortlist uses reversal rank, 20% old ranking control (remaining distinct mints), interleaved.
+Manual pool mode bypasses control allocation. Full ranking in report.json ranking_audit; lane counts in Summary.
+V2/V3 hard formulas unchanged, 300-trade cap and missing candle rules unchanged.
+The ranking is unvalidated and control lanes are not randomized; no causal performance claim.

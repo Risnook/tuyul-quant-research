@@ -57,4 +57,31 @@ class TestMulti(unittest.TestCase):
         self.assertEqual(pump_bars(a,p,900),[[60,1,1,1,1,5]])
         a["mint"]="wrong"
         with self.assertRaises(Invalid):pump_bars(a,p,900)
+    def test_reversal_ranking(self):
+        base={"dex":"pumpswap","discovery_quote_reserve_proxy":100,"discovery_buy5m":35,"discovery_sell5m":15}
+        a=dict(base,discovery_volume5m_usd=15000,discovery_change1h=-30,discovery_change5m=4)
+        b=dict(base,discovery_volume5m_usd=150000,discovery_change1h=45,discovery_change5m=20)
+        self.assertGreater(rank(a),rank(b))
+        self.assertAlmostEqual(reversal_rank(a)["rank_prior55m_return_pct"],100*(.7/1.04-1))
+        self.assertEqual(reversal_rank({})["rank_score"],0)
+        self.assertIn("h1",reversal_rank({})["rank_missing"])
+    def test_rank_no_age_filter(self):
+        p={"discovery_change1h":-25,"discovery_change5m":4}
+        self.assertEqual(rank(dict(p,pair_created_ms=1)),rank(dict(p,pair_created_ms=9999999999999)))
+    def test_shortlist_audit_and_control(self):
+        p={str(i):{"ca":str(i),"pool":str(i),"discovery_change1h":-25 if i<8 else 40,"discovery_change5m":4,
+                   "discovery_volume5m_usd":15000+i*100} for i in range(12)}
+        p["duplicate"]=dict(p["0"],pool="duplicate")
+        selected,audit=shortlist(p,10)
+        self.assertEqual(len(audit),12)
+        self.assertEqual(len({x["ca"] for x in selected}),10)
+        self.assertEqual(sum(x["rank_lane"]=="LEGACY_CONTROL" for x in selected),2)
+        self.assertEqual(sum(x["rank_status"]=="NOT_CHECKED" for x in audit),2)
+        self.assertEqual(selected[4]["rank_lane"],"LEGACY_CONTROL")
+        self.assertEqual(selected[9]["rank_lane"],"LEGACY_CONTROL")
+    def test_manual_shortlist(self):
+        p={"p":{"ca":"a","pool":"p"}}
+        selected,audit=shortlist(p,1,manual=True)
+        self.assertEqual(selected[0]["rank_lane"],"MANUAL")
+        self.assertEqual(audit[0]["rank_status"],"SELECTED")
 if __name__=="__main__":unittest.main()

@@ -396,6 +396,8 @@ def save(report,rows,candidates,out):
            "Parent gates NOT_CHECKED. Reserve observation timestamp unavailable.",
            "Providers: "+json.dumps(report.get("providers",{})),
            "Seed mints: "+str(report.get("seed_mints",0)),
+           "Ranked mints: "+str(report.get("ranked_mints",0)),
+           "Ranking lanes: "+json.dumps(report.get("ranking_lanes",{})),
            "WAIT breakdown: "+json.dumps(report.get("wait_reasons",{})),
            ""]
     for x in candidates:

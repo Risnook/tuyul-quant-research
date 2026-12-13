@@ -66,7 +66,7 @@ class Client:
         time.sleep(delay)
         self.last=time.monotonic()
         self.calls+=1
-        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.3"}
+        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.4"}
         if payload is not None:
             headers["Content-Type"]="application/json"
         try:
@@ -107,6 +107,9 @@ def dex_pair(x):
             "discovery_buy5m":(tx.get("m5") or {}).get("buys"),
             "discovery_sell5m":(tx.get("m5") or {}).get("sells"),
             "discovery_change5m":(x.get("priceChange") or {}).get("m5"),
+            "discovery_change1h":(x.get("priceChange") or {}).get("h1"),
+            "discovery_change6h":(x.get("priceChange") or {}).get("h6"),
+            "discovery_change24h":(x.get("priceChange") or {}).get("h24"),
             "pair_created_ms":x.get("pairCreatedAt"),
             "discovery_retrieved_utc":core.utc(time.time())}
 
@@ -287,7 +290,7 @@ def discover(dex,cap,supplied,extra_mints,errors):
             continue
     return pools,raw,len(seeds)
 
-def rank(p):
+def legacy_rank(p):
     # Soft ranking, not learned criteria: USD snapshots and quote proxy are not hard gates.
     def f(k):
         try:return core.num(p.get(k))
@@ -300,6 +303,78 @@ def rank(p):
     feasible=0<tx<100
     return (supported,reserve>core.RESERVE,vol>0,feasible,vol)
 
+def reversal_rank(p):
+    """Heuristic prioritization of rolling snapshots, NOT the ML gate or a probability."""
+    def value(k, nonnegative=False):
+        try:
+            v=core.num(p.get(k))
+            return None if nonnegative and v<0 else v
+        except Invalid:
+            return None
+    def clamp(x):return min(1.,max(0.,x))
+    m5=value("discovery_change5m")
+    h1=value("discovery_change1h")
+    vol=value("discovery_volume5m_usd",True)
+    reserve=value("discovery_quote_reserve_proxy",True)
+    buys=value("discovery_buy5m",True)
+    sells=value("discovery_sell5m",True)
+    tx=buys+sells if buys is not None and sells is not None else None
+    share=buys/tx if tx else None
+    # Compounding, not subtraction. Only a rolling endpoint return proxy, not peak drawdown.
+    prior55=(100*((1+h1/100)/(1+m5/100)-1)
+             if h1 is not None and m5 is not None and h1>-100 and m5>-100 else None)
+    correction=0.
+    if prior55 is not None and prior55<0:
+        depth=-prior55
+        correction=30*clamp(depth/15)*clamp((95-depth)/30)
+    recovery=0.
+    if m5 is not None:
+        # Prefer modest recovery rather than chasing an already large pump.
+        if m5>=0:recovery=20*clamp((m5+2)/5)*clamp((30-m5)/15)
+        else:recovery=8*clamp((m5+8)/8)
+    parts={"correction":correction,"recovery":recovery,
+           "buyer_count_share":15*clamp((share-.45)/.25) if share is not None else 0.,
+           "volume_usd":15*clamp(vol/15000) if vol is not None else 0.,
+           "quote_reserve_proxy":10*clamp(reserve/core.RESERVE) if reserve is not None else 0.,
+           "activity":5*clamp(tx/25) if tx is not None else 0.,
+           "flow_coverage_proxy":5. if tx is not None and 0<tx<100 else 0.}
+    missing=[k for k,v in (("m5",m5),("h1",h1),("volume5m",vol),("quote_reserve",reserve),("buys5m",buys),("sells5m",sells)) if v is None]
+    return {"rank_score":round(sum(parts.values()),6),"rank_components":{k:round(v,6) for k,v in parts.items()},
+            "rank_prior55m_return_pct":prior55,"rank_buy_count_share5m":share,
+            "rank_tx5m":tx,"rank_missing":missing,"rank_type":"HEURISTIC_NOT_ML"}
+
+def rank(p):
+    score=reversal_rank(p)["rank_score"]
+    return (score,legacy_rank(p))
+
+def shortlist(pools,limit,manual=False):
+    # One representative per mint. Keep all discovery scores for audit.
+    ranked=[]
+    seen=set()
+    for p in sorted(pools.values(),key=lambda x:(rank(x),x["pool"]),reverse=True):
+        if p["ca"] in seen:continue
+        seen.add(p["ca"])
+        ranked.append(dict(p,**reversal_rank(p)))
+    if manual:
+        picked=[dict(p,rank_lane="MANUAL") for p in ranked[:limit]]
+    else:
+        # Hold 20% of slots for old ranking as a coverage/control lane.
+        n=min(limit,len(ranked))
+        control_n=n//5
+        primary=ranked[:n-control_n]
+        used={p["ca"] for p in primary}
+        control=sorted((p for p in ranked if p["ca"] not in used),key=lambda x:(legacy_rank(x),x["pool"]),reverse=True)[:control_n]
+        picked=[]
+        for i,p in enumerate(primary):
+            picked.append(dict(p,rank_lane="REVERSAL"))
+            if (i+1)%4==0 and control:
+                picked.append(dict(control.pop(0),rank_lane="LEGACY_CONTROL"))
+        picked.extend(dict(p,rank_lane="LEGACY_CONTROL") for p in control)
+    lanes={p["ca"]:p["rank_lane"] for p in picked}
+    audit=[dict(p,rank_position=i+1,rank_lane=lanes.get(p["ca"],"NOT_SELECTED"),
+                rank_status="SELECTED" if p["ca"] in lanes else "NOT_CHECKED") for i,p in enumerate(ranked)]
+    return picked,audit
+
 def clients(chart_limit,limit,minutes=12):
     end=time.monotonic()+minutes*60
     return (Client(DEX,1.2,42,end),Client(GECKO,16,chart_limit+limit,end),Client(RPC,1.5,2*chart_limit+4,end),Client(PUMPDATA,12,12,end))
@@ -311,13 +386,7 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
     if not supplied:
         seed_list.extend(extra_discovery(pump,errors))
     pools,raw,seeds=discover(dex,cap,supplied or [],seed_list,errors)
-    selected=[]
-    seen=set()
-    for p in sorted(pools.values(),key=rank,reverse=True):
-        if p["ca"] in seen:continue
-        seen.add(p["ca"])
-        selected.append(p)
-        if len(selected)>=chart_limit:break
+    selected,ranking_audit=shortlist(pools,chart_limit,manual=bool(supplied))
     rows=[]
     full=0
     chart=0
@@ -370,9 +439,14 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
         x["snapshot_age_at_finish_sec"]=round(now-core.timestamp(x["window_end_utc"]),1)
         x["freshness_at_finish"]="WITHIN_240S" if x["snapshot_age_at_finish_sec"]<=240 else "STALE_RECHECK"
     matches.sort(key=lambda x:(x["freshness_at_finish"]=="WITHIN_240S",x["level"]=="V3_STRICT",x["volume_sol5m"]),reverse=True)
-    report={"version":"1.3","source":[DEX,GECKO,RPC,PUMPDATA],"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
+    report={"version":"1.4","source":[DEX,GECKO,RPC,PUMPDATA],"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
             "raw_discovery":raw,"seed_mints":seeds,"unique_pools":len(pools),"unique_mints":len({p["ca"] for p in pools.values()}),
-            "selected":len(selected),"chart_attempts":chart,"full_attempts":full,"calls":sum(c.calls for c in (dex,gecko,rpc,pump)),
+            "selected":len(selected),"ranked_mints":len(ranking_audit),"ranking_audit":ranking_audit,
+            "ranking_lanes":{lane:{"selected":sum(p["rank_lane"]==lane for p in selected),
+                "chart_or_full":sum(x.get("rank_lane")==lane and x["stage"] in ("CHART","FULL") for x in rows),
+                "full":sum(x.get("rank_lane")==lane and x["stage"]=="FULL" for x in rows),
+                "matches":sum(x.get("rank_lane")==lane for x in matches)} for lane in ("REVERSAL","LEGACY_CONTROL","MANUAL")},
+            "chart_attempts":chart,"full_attempts":full,"calls":sum(c.calls for c in (dex,gecko,rpc,pump)),
             "providers":{k:{"calls":c.calls,"cache_hits":c.hits,"blocked":c.blocked} for k,c in zip(("dex","gecko","rpc","pumpdata"),(dex,gecko,rpc,pump))},
             "strict":sum(x["level"]=="V3_STRICT" for x in matches),"standard_only":sum(x["level"]=="V2_STANDARD" for x in matches),
             "fresh_matches":sum(x["freshness_at_finish"]=="WITHIN_240S" for x in matches),"stale_matches":sum(x["freshness_at_finish"]=="STALE_RECHECK" for x in matches),
