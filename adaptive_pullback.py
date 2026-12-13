@@ -276,6 +276,10 @@ def run(b,audit):
     sensitivity.to_csv(out/'adaptive_sensitivity.csv',index=False)
     from v3_report import report
     report(out,notes,summary,allj,sensitivity,audit)
+    from v3_diagnostics import run_diagnostics
+    run_diagnostics(out,grid,rank,evaluate)
+    from verify_v3 import audit_results
+    audit_results(out)
     print(hold[['strategy','closed','unknown','realised','PF','dd_marked']].to_string(index=False))
 
 if __name__=='__main__':
