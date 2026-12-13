@@ -1,16 +1,16 @@
-# TUYUL ML SCREENER V1.2
-Manual experimental watchlist only. Run Actions > TUYUL ML Screener V1.2.
+# TUYUL ML SCREENER V1.3
+Manual experimental watchlist only. Run Actions > TUYUL ML Screener V1.3.
 No collector change, no automated market scans, no trading or paid service.
 V2/V3 formula unchanged in scanner.py. New entry point multisource.py.
-Default 500 raw discovery rows, 20 shortlist, 6 full validations, 12-minute internal deadline.
+Default 1000 unique seed mint addresses, 20 shortlist, 6 full validations, 12-minute internal deadline.
 DexScreener profiles and boosts (promotional bias) plus bounded search and optional user mint list;
-batch tokens/v1/solana in groups of 30. No comprehensive new-pair feed or guaranteed 500 rows.
+plus PumpData's last three UTC graduation days (complete pages only), batch tokens/v1/solana in groups of 30. No full-market coverage or guaranteed 1000 unique pools. No token-age eligibility gate; seed scope is limited. Rank likely uncapped flow higher (rolling tx count proxy only).
 Rolling USD volume and quote liquidity are soft rank only. No actual flow inferred from buy counts.
 Only SOL quoted pools. RPC getAccountInfo reads program-owned PumpSwap/CPMM pool state and
 WSOL SPL vault balance with mint/discriminator/slot checks. Gross vault balance may include fees;
 not synchronized to candle; unsupported layout WAIT. No USD liquidity proxy for reserve gate.
-GeckoTerminal 16 seconds between calls (~3.75/min), candle and trades only; capped trade responses
-or incomplete 15m coverage WAIT. No alternate flow provider implemented.
+GeckoTerminal 16 seconds between calls (~3.75/min), 60 candle limit, candle and trades only; capped trade responses
+or incomplete 15m coverage WAIT. No alternate flow provider implemented. PumpData mint-wide candles only diagnostic on canonical PumpSwap and post-pair window; never substitute as pool-equivalent. WAIT reasons exposed in summary.
 Provider-specific request budgets, no retry or endpoint rotation after 403/429.
 In-process TTL cache only, no cross-run cache; reserve observation timestamp unknown.
 CI runs unit tests and a small network connectivity probe when code changes, not a market scan.

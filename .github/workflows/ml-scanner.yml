@@ -1,4 +1,4 @@
-name: TUYUL ML Screener V1.2
+name: TUYUL ML Screener V1.3
 on:
   workflow_dispatch:
     inputs:
@@ -8,10 +8,10 @@ on:
         options: ['6','10','20','30']
         default: '6'
       discovery_limit:
-        description: Max raw discovery rows (duplicates possible)
+        description: Max unique seed mint addresses for batch lookup
         type: choice
-        options: ['100','200','500']
-        default: '500'
+        options: ['100','200','500','1000']
+        default: '1000'
       chart_limit:
         description: Max unique mint charts to inspect
         type: choice

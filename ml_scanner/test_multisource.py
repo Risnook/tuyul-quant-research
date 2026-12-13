@@ -39,4 +39,22 @@ class TestMulti(unittest.TestCase):
         p=dex_pair(x)
         self.assertEqual(p["discovery_quote_reserve_proxy"],100)
         self.assertNotIn("reserve_sol",p)
+    def test_graduations(self):
+        day="2027-01-15"
+        ts=int(dt.datetime(2027,1,15,12,tzinfo=dt.timezone.utc).timestamp())
+        a={"day":day,"complete":True,"count":2,"columns":["mint","ts"],"graduations":[["1"*32,ts-1],["2"*32,ts-2]]}
+        self.assertEqual(graduation_seeds(a,day,ts),["1"*32,"2"*32])
+        a["more"]=True
+        with self.assertRaises(Invalid):graduation_seeds(a,day,ts)
+    def test_rank_cap_proxy_not_gate(self):
+        p={"dex":"pumpswap","discovery_quote_reserve_proxy":100,"discovery_volume5m_usd":20000,"discovery_buy5m":25,"discovery_sell5m":20}
+        q=dict(p,discovery_buy5m=200)
+        self.assertGreater(rank(p),rank(q))
+    def test_mint_proxy_identity(self):
+        mint="1"*32
+        p={"ca":mint,"pool":canonical_pool(mint)}
+        a={"mint":mint,"quote":"SOL","res":"1m","more":False,"candles":[[60000,1,1,1,1,5,2]]}
+        self.assertEqual(pump_bars(a,p,900),[[60,1,1,1,1,5]])
+        a["mint"]="wrong"
+        with self.assertRaises(Invalid):pump_bars(a,p,900)
 if __name__=="__main__":unittest.main()

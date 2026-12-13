@@ -395,6 +395,8 @@ def save(report,rows,candidates,out):
            "Strict: "+str(report["strict"])+"; Standard only: "+str(report["standard_only"])+"; WAIT: "+str(report["wait"]),
            "Parent gates NOT_CHECKED. Reserve observation timestamp unavailable.",
            "Providers: "+json.dumps(report.get("providers",{})),
+           "Seed mints: "+str(report.get("seed_mints",0)),
+           "WAIT breakdown: "+json.dumps(report.get("wait_reasons",{})),
            ""]
     for x in candidates:
         lines.append("- "+x["level"]+" | CA: "+x["ca"]+" | "+x["freshness_at_finish"]+" | "+x["chart"])

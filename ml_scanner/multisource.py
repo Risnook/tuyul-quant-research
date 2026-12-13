@@ -1,5 +1,8 @@
 """Multi-source experimental watchlist. No trading, signing or scheduled scans."""
 import argparse
+import datetime as dt
+from collections import Counter
+from ml_scanner.canonical_pool import pool as canonical_pool
 import base64
 import hashlib
 import json
@@ -13,6 +16,7 @@ from ml_scanner import scanner as core
 DEX="https://api.dexscreener.com"
 GECKO=core.ROOT
 RPC="https://api.mainnet.solana.com"
+PUMPDATA="https://pumpdata.fun"
 PUMP="pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 CPMM="CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
 SPL="TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
@@ -62,15 +66,15 @@ class Client:
         time.sleep(delay)
         self.last=time.monotonic()
         self.calls+=1
-        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.2"}
+        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.3"}
         if payload is not None:
             headers["Content-Type"]="application/json"
         try:
             with urlopen(Request(url,data=payload,headers=headers),timeout=12) as response:
                 data=json.load(response)
         except HTTPError as e:
-            if e.code in (403,429):
-                self.blocked="HTTP "+str(e.code)+"; provider stopped; Retry-After="+str(e.headers.get("Retry-After","unknown"))
+            if e.code in (401,402,403,429):
+                self.blocked="HTTP "+str(e.code)+"; provider stopped; Retry-After="+str((e.headers or {}).get("Retry-After","unknown"))
                 raise RateStop(self.blocked) from e
             raise Invalid("HTTP "+str(e.code)) from e
         if isinstance(data,dict) and data.get("error"):
@@ -103,6 +107,7 @@ def dex_pair(x):
             "discovery_buy5m":(tx.get("m5") or {}).get("buys"),
             "discovery_sell5m":(tx.get("m5") or {}).get("sells"),
             "discovery_change5m":(x.get("priceChange") or {}).get("m5"),
+            "pair_created_ms":x.get("pairCreatedAt"),
             "discovery_retrieved_utc":core.utc(time.time())}
 
 def pool_vault(account,mint):
@@ -153,6 +158,85 @@ def chunks(a,n):
     for i in range(0,len(a),n):
         yield a[i:i+n]
 
+def graduation_seeds(body,day,now):
+    if body.get("day",day)!=day or not isinstance(body.get("graduations"),list):
+        raise Invalid("invalid graduation day/schema")
+    items=body["graduations"]
+    if "columns" in body:
+        items=[dict(zip(body["columns"],v,strict=True)) for v in items]
+    if body.get("complete") is not True or body.get("more") or body.get("count",len(items))!=len(items):
+        raise Invalid("incomplete graduation feed")
+    result=[]
+    for x in items:
+        if not core.address(x.get("mint")):continue
+        try:
+            t=x.get("ts",x.get("graduated_at"))
+            t=core.timestamp(t) if isinstance(t,str) and not t.isdigit() else int(t)
+            if t>now or dt.datetime.fromtimestamp(t,dt.timezone.utc).date().isoformat()!=day:continue
+            result.append((t,x["mint"]))
+        except (ValueError,TypeError,OverflowError,OSError):continue
+    return [m for _,m in sorted(result,reverse=True)]
+
+def extra_discovery(pump,errors):
+    seeds=[]
+    now=time.time()
+    today=dt.datetime.fromtimestamp(now,dt.timezone.utc).date()
+    for i in range(3):
+        day=(today-dt.timedelta(days=i)).isoformat()
+        try:
+            data=pump.call("/graduations/"+day+".json",ttl=60)
+            seeds.extend(graduation_seeds(data,day,now))
+        except Exception as e:
+            errors.append("PumpData graduations "+day+": "+str(e))
+            if pump.blocked:break
+    return list(dict.fromkeys(seeds))
+
+def pump_bars(body,p,end):
+    # A mint-wide series is permitted only for canonical PumpSwap pool; require
+    # post-migration coverage via verified canonical identity, and explicit SOL series.
+    if canonical_pool(p["ca"])!=p["pool"]:
+        raise Invalid("not canonical PumpSwap pool")
+    if (body.get("mint")!=p["ca"] or body.get("quote")!="SOL" or body.get("res")!="1m"
+            or body.get("more") is not False or not isinstance(body.get("candles"),list)):
+        raise Invalid("PumpData candle identity or coverage")
+    rows=[]
+    last=-1
+    for x in body["candles"]:
+        if len(x)!=7 or type(x[0]) is not int or x[0]%60000 or x[0]<=last:
+            raise Invalid("invalid PumpData sequence")
+        last=x[0]
+        if end-900<=x[0]//1000<end:
+            if None in x[1:6]:raise Invalid("PumpData empty candle")
+            rows.append([x[0]//1000,*x[1:6]])
+    return rows
+
+def read_bars(gecko,pump,p,end,row):
+    path="/pools/"+p["pool"]+"/ohlcv/minute"
+    params={"aggregate":1,"limit":60,"currency":"token","token":"base","before_timestamp":end,"include_empty_intervals":"false"}
+    try:
+        c=gecko.call(path,params=params,ttl=30)
+        bars=c["data"]["attributes"]["ohlcv_list"]
+        dd=core.candle_features(bars,end,time.time())
+        row["candle_source"]="GECKO"
+        return bars,dd
+    except RateStop:
+        raise
+    except Exception as e:
+        row["gecko_candle_issue"]=str(e)
+        # Do not silently substitute mint-wide candles for a different pool.
+        if p.get("reserve_program")!=PUMP or canonical_pool(p["ca"])!=p["pool"]:
+            raise Invalid("Gecko candle incomplete; canonical PumpData fallback unsupported") from e
+        # Require pair creation before the entire feature window. Discovery time is only a proxy.
+        created=p.get("pair_created_ms")
+        if not isinstance(created,(int,float)) or created/1000>end-900:
+            raise Invalid("fallback cannot establish post-pool window") from e
+        # Diagnostic only: mint-wide series may mix venues, so no ML pass from this source.
+        body=pump.call("/candles/"+p["ca"]+".json",params={"res":"1m","from":end-900,"to":end-1,"limit":30},ttl=30)
+        bars=pump_bars(body,p,end)
+        row["fallback_pullback15m"]=core.candle_features(bars,end,time.time())
+        row["candle_source"]="PUMPDATA_MINT_PROXY"
+        raise Invalid("mint-wide candle proxy not pool-equivalent; WAIT")
+
 def discover(dex,cap,supplied,extra_mints,errors):
     seeds=list(dict.fromkeys(extra_mints))
     pairs=[]
@@ -195,7 +279,6 @@ def discover(dex,cap,supplied,extra_mints,errors):
     raw=0
     for x in pairs:
         if x.get("chainId")!="solana":continue
-        if raw>=cap:break
         raw+=1
         try:
             p=dex_pair(x)
@@ -212,16 +295,22 @@ def rank(p):
     reserve=f("discovery_quote_reserve_proxy")
     vol=f("discovery_volume5m_usd")
     supported=str(p.get("dex","")).lower() in ("pumpswap","pumpfun","raydium")
-    return (supported,reserve>core.RESERVE,vol>0,vol)
+    tx=f("discovery_buy5m")+f("discovery_sell5m")
+    # Prefer active windows with lower risk of the 300-trade cap, not a hard gate.
+    feasible=0<tx<100
+    return (supported,reserve>core.RESERVE,vol>0,feasible,vol)
 
 def clients(chart_limit,limit,minutes=12):
     end=time.monotonic()+minutes*60
-    return (Client(DEX,1.2,30,end),Client(GECKO,16,chart_limit+limit,end),Client(RPC,1.5,2*chart_limit+4,end))
+    return (Client(DEX,1.2,42,end),Client(GECKO,16,chart_limit+limit,end),Client(RPC,1.5,2*chart_limit+4,end),Client(PUMPDATA,12,12,end))
 
 def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
-    dex,gecko,rpc=clients(chart_limit,limit)
+    dex,gecko,rpc,pump=clients(chart_limit,limit)
     errors=[]
-    pools,raw,seeds=discover(dex,cap,supplied or [],extra_mints or [],errors)
+    seed_list=list(extra_mints or [])
+    if not supplied:
+        seed_list.extend(extra_discovery(pump,errors))
+    pools,raw,seeds=discover(dex,cap,supplied or [],seed_list,errors)
     selected=[]
     seen=set()
     for p in sorted(pools.values(),key=rank,reverse=True):
@@ -250,9 +339,7 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
             path="/pools/"+p["pool"]
             chart+=1
             row["stage"]="CHART"
-            c=gecko.call(path+"/ohlcv/minute",params={"aggregate":1,"limit":30,"currency":"token","token":"base","before_timestamp":end,"include_empty_intervals":"false"},ttl=30)
-            bars=c["data"]["attributes"]["ohlcv_list"]
-            dd=core.candle_features(bars,end,time.time())
+            bars,dd=read_bars(gecko,pump,dict(p,**{"reserve_program":row["reserve_program"]}),end,row)
             row.update(pullback15m=dd,window_end_utc=core.utc(end))
             if dd<.15:
                 row.update(level="FILTER_FAIL",status="FILTER_FAIL",reason="pullback")
@@ -270,7 +357,8 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
         except RateStop as e:
             row["reason"]=str(e)
             errors.append(str(e))
-            break
+            if gecko.blocked or rpc.blocked or "wall-clock" in str(e):break
+            continue
         except Exception as e:
             row["reason"]=str(e)
     # Explicitly represent unattempted selections after a provider stop.
@@ -282,21 +370,24 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
         x["snapshot_age_at_finish_sec"]=round(now-core.timestamp(x["window_end_utc"]),1)
         x["freshness_at_finish"]="WITHIN_240S" if x["snapshot_age_at_finish_sec"]<=240 else "STALE_RECHECK"
     matches.sort(key=lambda x:(x["freshness_at_finish"]=="WITHIN_240S",x["level"]=="V3_STRICT",x["volume_sol5m"]),reverse=True)
-    report={"version":"1.2","source":[DEX,GECKO,RPC],"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
+    report={"version":"1.3","source":[DEX,GECKO,RPC,PUMPDATA],"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
             "raw_discovery":raw,"seed_mints":seeds,"unique_pools":len(pools),"unique_mints":len({p["ca"] for p in pools.values()}),
-            "selected":len(selected),"chart_attempts":chart,"full_attempts":full,"calls":sum(c.calls for c in (dex,gecko,rpc)),
-            "providers":{k:{"calls":c.calls,"cache_hits":c.hits,"blocked":c.blocked} for k,c in zip(("dex","gecko","rpc"),(dex,gecko,rpc))},
+            "selected":len(selected),"chart_attempts":chart,"full_attempts":full,"calls":sum(c.calls for c in (dex,gecko,rpc,pump)),
+            "providers":{k:{"calls":c.calls,"cache_hits":c.hits,"blocked":c.blocked} for k,c in zip(("dex","gecko","rpc","pumpdata"),(dex,gecko,rpc,pump))},
             "strict":sum(x["level"]=="V3_STRICT" for x in matches),"standard_only":sum(x["level"]=="V2_STANDARD" for x in matches),
             "fresh_matches":sum(x["freshness_at_finish"]=="WITHIN_240S" for x in matches),"stale_matches":sum(x["freshness_at_finish"]=="STALE_RECHECK" for x in matches),
             "wait":sum(x["status"]=="WAIT" for x in rows),"filter_fail":sum(x["status"]=="FILTER_FAIL" for x in rows),
+            "wait_reasons":dict(Counter(x["reason"] for x in rows if x["status"]=="WAIT")),
             "errors":errors,"ready":"NOT_CHECKED","paper_entries":0,"validation":"EXPERIMENTAL_NOT_VALIDATED"}
     return report,rows,matches
 
 def probe():
-    dex,gecko,rpc=clients(2,2,minutes=3)
+    dex,gecko,rpc,pump=clients(2,2,minutes=3)
     result={}
     errors=[]
-    pools,raw,seeds=discover(dex,100,[],[],errors)
+    seed_list=extra_discovery(pump,errors)
+    result["PUMPDATA_DISCOVERY"]={"status":"PASS" if seed_list else "BLOCKED_OR_EMPTY","unique_seeds":len(seed_list),"errors":list(errors)}
+    pools,raw,seeds=discover(dex,500,[],seed_list,errors)
     result["DEX"]={"status":"PASS" if pools else "BLOCKED_OR_EMPTY","raw":raw,"pools":len(pools),"seeds":seeds,"errors":errors}
     try:
         v=rpc.rpc("getVersion")
@@ -324,7 +415,7 @@ def probe():
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--limit",type=int,default=6,choices=range(1,31))
-    ap.add_argument("--discovery-limit",type=int,default=500,choices=range(1,501))
+    ap.add_argument("--discovery-limit",type=int,default=1000,choices=range(1,1001))
     ap.add_argument("--chart-limit",type=int,default=20,choices=range(1,101))
     ap.add_argument("--pools",default="")
     ap.add_argument("--mints",default="")
