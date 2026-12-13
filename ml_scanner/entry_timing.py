@@ -4,12 +4,52 @@ from ml_scanner import scanner as core
 PHASE_ORDER={"CONFIRMED_REVERSAL":3,"ACCUMULATION":2,"EARLY_REVERSAL":1,
              "OBSERVING":0,"NOT_CHECKED":0}
 
+def observed_flow(trades,end,now,mint):
+    """Diagnostics only, including capped data. Never infer completeness from cap."""
+    if not trades:raise core.Invalid("empty trades")
+    seen=set()
+    times=[]
+    buy=sell=previous=0.
+    for row in trades:
+        a=row["attributes"]
+        ident=row.get("id")
+        if not ident or ident in seen:raise core.Invalid("missing/duplicate trade ID")
+        seen.add(ident)
+        t=core.timestamp(a["block_timestamp"])
+        if t>now+5:raise core.Invalid("future trade timestamp")
+        times.append(t)
+        if not end-600<=t<end:continue
+        if a.get("is_anomalous") is True:raise core.Invalid("anomalous trade")
+        pair=(a.get("from_token_address"),a.get("to_token_address"))
+        if pair==(core.SOL,mint) and a.get("kind")=="buy":
+            amount=core.num(a.get("from_token_amount"))
+            if amount<=0:raise core.Invalid("invalid amount")
+            if t>=end-300:buy+=amount
+        elif pair==(mint,core.SOL) and a.get("kind")=="sell":
+            amount=core.num(a.get("to_token_amount"))
+            if amount<=0:raise core.Invalid("invalid amount")
+            if t>=end-300:sell+=amount
+            else:previous+=amount
+        else:raise core.Invalid("unexpected trade side or direction")
+    if min(times)>=end-600 or max(times)<end or now-max(times)>120:
+        raise core.Invalid("observed flow does not bracket 10m or stale")
+    return {"timing_observed_buy_sol5m":buy,"timing_observed_sell_sol5m":sell,
+            "timing_observed_prior_sell_sol5m":previous,
+            "timing_observed_netflow_sol5m":buy-sell,
+            "timing_observed_seller_ratio":sell/previous if previous>0 else None,
+            "timing_observed_flow_status":"CAPPED_PARTIAL" if len(trades)>=300 else "DIAGNOSTIC_ONLY"}
+
 def timing(bars,trades,end,now,mint):
     out={"timing_phase":"OBSERVING","timing_status":"WAIT",
          "timing_asof_utc":core.utc(end),"timing_retrieved_utc":core.utc(now),
          "timing_smart_flag":None,"timing_smart_status":"SMART_PROXY_UNAVAILABLE",
          "timing_seller_flag":None,"timing_coverage":"UNVERIFIED",
          "timing_reason":"DATA_INCOMPLETE","timing_score":0}
+    if trades is not None:
+        try:out.update(observed_flow(trades,end,now,mint))
+        except (ValueError,TypeError,KeyError,IndexError) as e:
+            out["timing_observed_flow_status"]="UNAVAILABLE"
+            out["timing_observed_flow_reason"]=str(e)
     # Use only exact closed bars; never fill missing candles.
     try:
         dd=core.candle_features(bars,end,now)
