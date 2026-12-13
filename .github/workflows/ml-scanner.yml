@@ -1,12 +1,22 @@
-name: TUYUL ML Screener V1
+name: TUYUL ML Screener V1.1
 on:
   workflow_dispatch:
     inputs:
       limit:
-        description: Max pools to investigate (1-6)
+        description: Max pools for full validation
         type: choice
-        options: ['1','2','3','4','5','6']
-        default: '4'
+        options: ['6','10','20','30']
+        default: '30'
+      discovery_limit:
+        description: Max raw discovery rows (duplicates possible)
+        type: choice
+        options: ['100','200','500']
+        default: '500'
+      chart_limit:
+        description: Max unique mint charts to inspect
+        type: choice
+        options: ['20','50','100']
+        default: '100'
       pools:
         description: Optional comma-separated pool addresses, not mint addresses
         type: string
@@ -19,7 +29,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -30,8 +40,10 @@ jobs:
       - name: Manual research scan
         env:
           LIMIT: ${{ inputs.limit }}
+          DISCOVERY_LIMIT: ${{ inputs.discovery_limit }}
+          CHART_LIMIT: ${{ inputs.chart_limit }}
           POOLS: ${{ inputs.pools }}
-        run: python -m ml_scanner.scanner --limit "$LIMIT" --pools "$POOLS"
+        run: python -m ml_scanner.scanner --limit "$LIMIT" --discovery-limit "$DISCOVERY_LIMIT" --chart-limit "$CHART_LIMIT" --pools "$POOLS"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

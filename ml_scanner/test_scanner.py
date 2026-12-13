@@ -68,5 +68,42 @@ class TestScanner(unittest.TestCase):
             self.assertEqual(get.call_count,1)
             self.assertFalse(candidates)
             self.assertEqual(report["errors"],["429"])
+    def test_discovery_rank(self):
+        a={"reserve_sol":100,"quote_price_usd":100,"discovery_volume5m_usd":10000}
+        b={"reserve_sol":10,"quote_price_usd":100,"discovery_volume5m_usd":100000}
+        self.assertGreater(discovery_rank(a),discovery_rank(b))
+        self.assertGreater(discovery_rank({}),discovery_rank(b))
+    def test_staged_scan(self):
+        c,t=fixture()
+        pool="22222222222222222222222222222222"
+        item={"attributes":{"address":pool,"quote_token_balance":"100","volume_usd":{"m5":"10000"}},
+              "relationships":{"base_token":{"data":{"id":"solana_"+MINT}},
+                               "quote_token":{"data":{"id":"solana_"+SOL}}}}
+        def fake(path,**kw):
+            if path.endswith("/ohlcv/minute"):
+                return {"data":{"attributes":{"ohlcv_list":c}}}
+            if path.endswith("/trades"):
+                return {"data":t}
+            if path=="pools/"+pool:
+                return {"data":item}
+            return {"data":[item]}
+        with patch("ml_scanner.scanner.time.time",return_value=END+95),patch.object(API,"get",side_effect=fake):
+            report,rows,matches=scan(1,discovery_limit=3,chart_limit=1)
+        self.assertEqual(report["raw_discovery"],3)
+        self.assertEqual(report["discovery_duplicates"],2)
+        self.assertEqual(report["chart_attempts"],1)
+        self.assertEqual(report["full_attempts"],1)
+        self.assertEqual(matches[0]["level"],"V3_STRICT")
+        self.assertEqual(matches[0]["freshness_at_finish"],"WITHIN_240S")
+    def test_chart_early_reject(self):
+        c,t=fixture()
+        c=[[r[0],1,1.01,.99,1,1] for r in c]
+        pool="22222222222222222222222222222222"
+        with patch("ml_scanner.scanner.time.time",return_value=END+95),patch.object(API,"get",return_value={"data":{"attributes":{"ohlcv_list":c}}}) as get:
+            report,rows,matches=scan(1,[pool],chart_limit=1)
+        self.assertEqual(get.call_count,1)
+        self.assertEqual(report["full_attempts"],0)
+        self.assertEqual(rows[0]["reason"],"pullback")
+        self.assertFalse(matches)
 if __name__=="__main__":
     unittest.main()

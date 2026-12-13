@@ -1,15 +1,15 @@
-# TUYUL ML SCREENER V1 (experimental)
+# TUYUL ML SCREENER V1.1 (experimental)
 
 Separate module in the quant research repository, not the historical collector.
 Manual scan only. No scheduled scan, wallet, trades, keys, paid APIs or changes to old workflows.
 The separate push CI runs offline unit tests only when this module changes.
 
 ## Run from phone
-Actions > TUYUL ML Screener V1 > Run workflow > main. Default 4 pools, max 6.
+Actions > TUYUL ML Screener V1.1 > Run workflow > main. Default 500 raw discovery rows, 100 chart checks, 30 full validation attempts. Smaller presets are available.
 Optional input: comma-separated Solana **pool** addresses (not mint CA).
 Download artifact tuyul-ml-screening or read Actions job summary.
 Local: python -m unittest discover -s ml_scanner -p 'test_*.py' -v
-Then python -m ml_scanner.scanner --limit 4
+Then python -m ml_scanner.scanner --limit 30 --discovery-limit 500 --chart-limit 100
 
 ## Formula and provenance
 Based on results/events.csv and signals.py at 6c85a7f693f917a040e0f6fc3e62184216d03f1d.
@@ -25,8 +25,11 @@ No age/market-cap filter in ML research; not a Fresh Momentum READY gate.
 
 ## Data validation and limitations
 Free GeckoTerminal API only, docs https://api.geckoterminal.com/docs/index.html
-Discovery page 1 each of trending 5m, top and new. Rank by provider rolling volume USD,
-one pool per mint before deeper checks, not comprehensive Solana or meme-only discovery.
+Interleave trending 5m, top and new pages (max 10 per source and 25 total requests).
+Up to 500 raw returned rows, including duplicates and unsupported pools, not 500 unique tokens.
+Deduplicate pools and rank using rolling reserve/volume as soft priority (missing values remain eligible),
+then one pool per mint, up to 100 candle checks. Only pullback >=15% advances to full validation,
+up to 30 detail/trade checks. Early stop at limits or provider error. No comprehensive Solana coverage.
 Manual input bypasses discovery ranking. Only base token / wrapped SOL orientation.
 15 contiguous closed 1m candles, price in quote token, exact SOL amounts from swap sides.
 Reject missing fields, stale or nonbracketing trade history, duplicate IDs, responses >=300.
@@ -37,6 +40,8 @@ provider cache; expire after 240s. Reserve snapshot and signal candle are not sy
 Provider bars and trade classification can differ from historical source (domain shift).
 Every match WATCH_PROVISIONAL; safety, migration, holders, LP lock, quotes, execution,
 wallet quality and all parent gates NOT_CHECKED. No READY and no executable entry.
-HTTP 403/429 stops all further calls, no retry. Budget <=21, pace one call per 7 seconds.
+HTTP 403/429 stops all further calls, no retry. Budget <=185 requests, pace one call per 7 seconds, 26-minute API wall-clock deadline; workflow timeout 32 minutes.
+Each candidate has its own closed window and retrieval timestamp. Older matches at completion are STALE_RECHECK,
+not current market signals. Unit tests are offline; live provider coverage is not guaranteed.
 Output candidates.csv/json (unique CA), audit.csv/json (all evaluated), report.json, SUMMARY.md.
 No result means no matches in checked scope, not a market-wide absence.

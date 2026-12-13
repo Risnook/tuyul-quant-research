@@ -1,4 +1,4 @@
-"""TUYUL ML SCREENER V1. Research watchlist only; no wallet/orders.
+"""TUYUL ML SCREENER V1.1. Research watchlist only; no wallet/orders.
 Free GeckoTerminal, SOL-quoted pools only. UTC closed-minute windows.
 """
 import argparse
@@ -71,9 +71,10 @@ def pool_info(resource):
             "market_cap_usd": a.get("market_cap_usd"),
             "fdv_usd": a.get("fdv_usd"),
             "discovery_volume5m_usd": a.get("volume_usd", {}).get("m5"),
+            "quote_price_usd": a.get("quote_token_price_usd"),
             "chart": "https://dexscreener.com/solana/" + p}
 
-def features(candles, trades, end, now, mint, reserve):
+def candle_features(candles, end, now):
     # 15 contiguous closed 1m bars, without fabricated zero-volume bars.
     if end % 60 or not 0 <= now-end <= 240:
         raise Invalid("stale or unaligned window")
@@ -94,6 +95,11 @@ def features(candles, trades, end, now, mint, reserve):
         bars[t]=(o,h,l,c)
     if set(bars)!=need:
         raise Invalid("15 closed contiguous candles unavailable")
+    return 1-bars[end-60][3]/max(b[1] for b in bars.values())
+
+def features(candles, trades, end, now, mint, reserve):
+    pullback=candle_features(candles,end,now)
+    start=end-900
     # Reject a capped response, even if the oldest timestamp looks adequate.
     # The public endpoint has no proven exhaustive pagination contract here.
     if not trades or len(trades)>=300:
@@ -152,7 +158,7 @@ def features(candles, trades, end, now, mint, reserve):
             "reserve_sol":reserve,"netflow_sol5m":buy-sell,
             "imbalance5m":(buy-sell)/vol,"buy_ratio15m":nb/(nb+ns),
             "buys15m":nb,"sells15m":ns,
-            "pullback15m":1-bars[end-60][3]/max(b[1] for b in bars.values())}
+            "pullback15m":pullback}
 
 def classify(f):
     checks={"pullback":f["pullback15m"]>=.15,
@@ -172,7 +178,10 @@ class API:
         self.budget=budget
         self.calls=0
         self.last=0.0
+        self.deadline=time.monotonic()+26*60
     def get(self,path,**params):
+        if time.monotonic()+20>=self.deadline:
+            raise RateStop("scan wall-clock budget exhausted")
         if self.calls>=self.budget:
             raise RateStop("request budget exhausted")
         time.sleep(max(0,7-(time.monotonic()-self.last)))
@@ -193,40 +202,86 @@ def safe_volume(p):
     except Invalid:
         return -1
 
-def scan(limit=4, supplied=None):
-    api=API(3+3*limit)
+def discovery_rank(p):
+    """Soft prioritization only: rolling snapshot is not the closed-window gate."""
+    try:
+        reserve=num(p.get("reserve_sol"))
+        reserve_state=2 if reserve>RESERVE else 0
+    except Invalid:
+        reserve_state=1
+    try:
+        price=num(p.get("quote_price_usd"))
+        if price<=0:
+            raise Invalid("nonpositive quote price")
+        vol_sol=num(p.get("discovery_volume5m_usd"))/price
+        volume_state=2 if vol_sol>VOLUME else 0
+    except Invalid:
+        volume_state=1
+    return (min(reserve_state,volume_state),reserve_state+volume_state,safe_volume(p))
+
+def scan(limit=30, supplied=None, discovery_limit=500, chart_limit=100):
+    if not 1<=limit<=30 or not 1<=chart_limit<=100 or not 1<=discovery_limit<=500:
+        raise Invalid("invalid scan limits")
+    # 25 list requests, up to 100 candles, up to 30 * (detail+trades).
+    api=API(25+chart_limit+2*limit)
     report={"started_utc":utc(time.time()),"source":ROOT,"scope":"SOL quoted pools only",
             "mode":"READ_ONLY_PAPER_LIVE_OFF","validation":"EXPLORATORY_NOT_VALIDATED",
             "raw_discovery":0,"unique_pools":0,"unique_mints":0,"errors":[],
-            "universe":"manual pools" if supplied else "trending 5m, top and new, page 1 each"}
+            "discovery_limit":discovery_limit,"chart_limit":chart_limit,"full_limit":limit,
+            "universe":"manual pools" if supplied else "trending 5m, top and new; interleaved pages",
+            "discovery_pages":0,"chart_attempts":0,"full_attempts":0,"chart_pass":0,
+            "discovery_duplicates":0,"discovery_unsupported":0}
     pools={}
+    all_pool_ids=set()
     results=[]
     stop=False
     if supplied:
-        for p in supplied[:limit]:
+        for p in supplied:
             if not address(p):
                 raise Invalid("invalid manual pool address")
             pools[p]={"pool":p}
     else:
-        for path,params in [("trending_pools",{"duration":"5m"}),("pools",{}),("new_pools",{})]:
-            try:
-                data=api.get(path,page=1,**params)["data"]
-                report["raw_discovery"]+=len(data)
-                for row in data:
-                    try:
-                        p=pool_info(row)
-                        pools[p["pool"]]=p
-                    except (Invalid,KeyError,TypeError):
-                        continue
-            except RateStop as e:
-                report["errors"].append(str(e))
-                stop=True
+        sources=[("trending_pools",{"duration":"5m"}),("pools",{}),("new_pools",{})]
+        exhausted=set()
+        for page in range(1,11):
+            for path,params in sources:
+                if path in exhausted:
+                    continue
+                if report["raw_discovery"]>=discovery_limit or report["discovery_pages"]>=25:
+                    break
+                report["discovery_pages"]+=1
+                try:
+                    data=api.get(path,page=page,**params)["data"]
+                    if not isinstance(data,list):
+                        raise Invalid("invalid discovery list")
+                    if not data:
+                        exhausted.add(path)
+                    for item in data[:discovery_limit-report["raw_discovery"]]:
+                        report["raw_discovery"]+=1
+                        try:
+                            pool_id=item["attributes"]["address"]
+                            if pool_id in all_pool_ids:
+                                report["discovery_duplicates"]+=1
+                            all_pool_ids.add(pool_id)
+                            p=pool_info(item)
+                            p["discovery_retrieved_utc"]=utc(time.time())
+                            p["discovery_source"]=path
+                            pools[p["pool"]]=p
+                        except (Invalid,KeyError,TypeError):
+                            report["discovery_unsupported"]+=1
+                except RateStop as e:
+                    report["errors"].append(str(e))
+                    stop=True
+                    break
+                except Exception as e:
+                    report["errors"].append(path+" page "+str(page)+": "+str(e))
+                    exhausted.add(path)
+            if stop or report["raw_discovery"]>=discovery_limit or report["discovery_pages"]>=25 or len(exhausted)==len(sources):
                 break
-            except Exception as e:
-                report["errors"].append(path+": "+str(e))
+    report["unique_pools_all_orientations"]=len(all_pool_ids) if not supplied else len(pools)
     report["unique_pools"]=len(pools)
     report["unique_mints"]=len({p["ca"] for p in pools.values() if "ca" in p})
-    ranked=sorted(pools.values(),key=lambda p:safe_volume(p) if "ca" in p else 0,reverse=True)
+    ranked=sorted(pools.values(),key=lambda p:discovery_rank(p) if "ca" in p else (0,0,0),reverse=True)
     selected=[]
     seen=set()
     for p in ranked:
@@ -235,34 +290,52 @@ def scan(limit=4, supplied=None):
             continue
         seen.add(mint)
         selected.append(p)
-        if len(selected)>=limit:
+        if len(selected)>=chart_limit:
             break
     report["selected"]=len(selected)
     for p in selected:
         row=dict(p)
         row.update(level="NOT_CHECKED",status="WAIT",reason="not checked",
-                   parent_gates="NOT_CHECKED",live_trading="OFF")
-        if stop:
+                   stage="NOT_CHECKED",parent_gates="NOT_CHECKED",live_trading="OFF")
+        if stop or report["full_attempts"]>=limit:
+            row["reason"]="API stopped or full-validation budget reached"
             results.append(row)
             continue
         try:
             path="pools/"+p["pool"]
+            end=int((time.time()-75)//60)*60
+            report["chart_attempts"]+=1
+            row["stage"]="CHART"
+            candle=api.get(path+"/ohlcv/minute",aggregate=1,limit=30,currency="token",
+                           token="base",before_timestamp=end,include_empty_intervals="false")
+            bars=candle["data"]["attributes"]["ohlcv_list"]
+            pullback=candle_features(bars,end,time.time())
+            row.update(pullback15m=pullback,window_end_utc=utc(end))
+            if pullback<.15:
+                row.update(level="FILTER_FAIL",status="FILTER_FAIL",reason="pullback")
+                results.append(row)
+                continue
+            report["chart_pass"]+=1
+            report["full_attempts"]+=1
+            row["stage"]="FULL"
             detail=pool_info(api.get(path)["data"])
             if detail["pool"]!=p["pool"] or ("ca" in p and detail["ca"]!=p["ca"]):
                 raise Invalid("pool identity mismatch")
             row.update(detail)
             row["reserve_retrieved_utc"]=utc(time.time())
-            # Provider does not publish the reserve observation time here.
             row["reserve_observed_utc"]=None
             if detail["reserve_sol"] is None:
                 raise Invalid("actual quote balance not exposed; no USD proxy")
-            end=int((time.time()-75)//60)*60
-            candle=api.get(path+"/ohlcv/minute",aggregate=1,limit=30,currency="token",
-                           token="base",before_timestamp=end,include_empty_intervals="false")
-            bars=candle["data"]["attributes"]["ohlcv_list"]
+            reserve=num(detail["reserve_sol"])
+            if reserve<0:
+                raise Invalid("invalid quote reserve")
+            if reserve<=RESERVE:
+                row.update(level="FILTER_FAIL",status="FILTER_FAIL",reason="reserve")
+                results.append(row)
+                continue
             trade=api.get(path+"/trades",trade_volume_in_usd_greater_than=0)["data"]
             now=time.time()
-            f=features(bars,trade,end,now,detail["ca"],detail["reserve_sol"])
+            f=features(bars,trade,end,now,detail["ca"],reserve)
             row.update(f)
             row["retrieved_utc"]=utc(now)
             row["level"],row["reason"]=classify(f)
@@ -274,21 +347,27 @@ def scan(limit=4, supplied=None):
         except Exception as e:
             row["reason"]=str(e)
         results.append(row)
-    # Keep every investigated pool in audit; only strongest distinct mint in watchlist.
     matched={}
     priority={"V3_STRICT":2,"V2_STANDARD":1}
+    finished=time.time()
     for row in results:
         if row["status"]!="WATCH_PROVISIONAL":
             continue
+        # Long scans are asynchronous snapshots, not simultaneous signals.
+        row["snapshot_age_at_finish_sec"]=round(finished-timestamp(row["window_end_utc"]),1)
+        row["freshness_at_finish"]="STALE_RECHECK" if row["snapshot_age_at_finish_sec"]>240 else "WITHIN_240S"
         key=lambda x:(priority[x["level"]],x["volume_sol5m"])
         if row["ca"] not in matched or key(row)>key(matched[row["ca"]]):
             matched[row["ca"]]=row
-    candidates=sorted(matched.values(),key=lambda x:(priority[x["level"]],x["volume_sol5m"]),reverse=True)
-    report.update(finished_utc=utc(time.time()),calls=api.calls,budget=api.budget,
+    candidates=sorted(matched.values(),key=lambda x:(x["freshness_at_finish"]=="WITHIN_240S",priority[x["level"]],x["volume_sol5m"]),reverse=True)
+    report.update(finished_utc=utc(finished),calls=api.calls,budget=api.budget,
                   discovered_not_selected=max(0,len(pools)-len(selected)),
-                  investigated=len(results),unique_mints_in_audit=len({r["ca"] for r in results if "ca" in r}),
+                  investigated=sum(x["stage"]!="NOT_CHECKED" for x in results),
+                  unique_mints_in_audit=len({r["ca"] for r in results if "ca" in r}),
                   standard_only=sum(x["level"]=="V2_STANDARD" for x in candidates),
                   strict=sum(x["level"]=="V3_STRICT" for x in candidates),
+                  fresh_matches=sum(x["freshness_at_finish"]=="WITHIN_240S" for x in candidates),
+                  stale_matches=sum(x["freshness_at_finish"]=="STALE_RECHECK" for x in candidates),
                   wait=sum(x["status"]=="WAIT" for x in results),
                   filter_fail=sum(x["status"]=="FILTER_FAIL" for x in results),
                   ready="NOT_CHECKED",paper_entries=0)
@@ -308,14 +387,16 @@ def save(report,rows,candidates,out):
                 w.writerow({k:("'"+v if isinstance(v,str) and v.startswith(("=","+","-","@","\t","\r")) else v)
                             for k,v in row.items()})
     (out/"report.json").write_text(json.dumps(report,indent=2))
-    lines=["# TUYUL ML SCREENER V1","READ ONLY / WATCHLIST / LIVE OFF",
+    lines=["# TUYUL ML SCREENER V1.1","READ ONLY / WATCHLIST / LIVE OFF",
            "Candidates are provisional, never entry recommendations.",
-           "API calls: "+str(report["calls"])+"; selected: "+str(report["selected"]),
+           "Raw discovery: "+str(report.get("raw_discovery",0))+"; unique supported pools: "+str(report.get("unique_pools",0))+"; unique mints: "+str(report.get("unique_mints",0)),
+           "API calls: "+str(report["calls"])+"; chart attempts: "+str(report.get("chart_attempts",0))+"; full attempts: "+str(report.get("full_attempts",0)),
+           "Fresh matches: "+str(report.get("fresh_matches",0))+"; stale snapshots require recheck: "+str(report.get("stale_matches",0)),
            "Strict: "+str(report["strict"])+"; Standard only: "+str(report["standard_only"])+"; WAIT: "+str(report["wait"]),
            "Parent gates NOT_CHECKED. Reserve observation timestamp unavailable.",
            ""]
     for x in candidates:
-        lines.append("- "+x["level"]+" | CA: "+x["ca"]+" | "+x["chart"])
+        lines.append("- "+x["level"]+" | CA: "+x["ca"]+" | "+x["freshness_at_finish"]+" | "+x["chart"])
     for e in report["errors"]:
         lines.append("- API blocker: "+str(e).replace("\n"," "))
     if not candidates:
@@ -329,14 +410,16 @@ def save(report,rows,candidates,out):
 
 def main():
     ap=argparse.ArgumentParser()
-    ap.add_argument("--limit",type=int,default=4,choices=range(1,7))
+    ap.add_argument("--limit",type=int,default=30,choices=range(1,31))
+    ap.add_argument("--discovery-limit",type=int,default=500,choices=range(1,501))
+    ap.add_argument("--chart-limit",type=int,default=100,choices=range(1,101))
     ap.add_argument("--pools",default="",help="comma-separated Solana pool addresses, not mints")
     ap.add_argument("--out",default="ml_scanner_out")
     args=ap.parse_args()
     supplied=list(dict.fromkeys(s.strip() for s in args.pools.split(",") if s.strip()))
-    if len(supplied)>args.limit:
+    if len(supplied)>min(args.limit,args.chart_limit):
         ap.error("manual pools exceed limit")
-    save(*scan(args.limit,supplied),Path(args.out))
+    save(*scan(args.limit,supplied,args.discovery_limit,args.chart_limit),Path(args.out))
 
 if __name__=="__main__":
     main()
