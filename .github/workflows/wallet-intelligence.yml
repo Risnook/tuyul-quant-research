@@ -1,0 +1,44 @@
+name: TUYUL Wallet Intelligence ML V1
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Probe credentials and Solana support, or collect a bounded research pilot
+        type: choice
+        options: [probe, pilot]
+        default: probe
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: tuyul-wallet-intelligence-manual
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Offline unit tests
+        run: python -m unittest discover -s wallet_intelligence -p 'test_*.py' -v
+      - name: Read-only OKX research
+        env:
+          OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
+          OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
+          OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          RUN_MODE: ${{ inputs.mode }}
+        run: python -m wallet_intelligence.engine --mode "$RUN_MODE"
+      - name: Upload research report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuyul-wallet-intelligence
+          path: wallet_intelligence_out/
+          retention-days: 3
+          if-no-files-found: warn
