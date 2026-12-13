@@ -7,7 +7,7 @@ on:
         required: true
         default: pilot
         type: choice
-        options: [pilot, research]
+        options: [pilot, audit, research]
 permissions:
   contents: read
 concurrency:
@@ -45,9 +45,37 @@ jobs:
         with:
           key: core-90e6f02-v1
           path: data
+      - if: inputs.mode != 'pilot'
+        uses: actions/cache/restore@v4
+        id: extra
+        with:
+          key: stats-90e6f02-v1
+          path: |
+            data/token_stats
+            data/replay_hours
+            data/mature_days
+            data/extra.json
+      - if: inputs.mode != 'pilot' && steps.extra.outputs.cache-hit != 'true'
+        run: |
+          docker pull postgres:18-bookworm
+          chmod +x pg-read
+          EXTRA=1 PG_RESTORE=./pg-read python -u ingest.py
+      - if: inputs.mode != 'pilot' && steps.extra.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: stats-90e6f02-v1
+          path: |
+            data/token_stats
+            data/replay_hours
+            data/mature_days
+            data/extra.json
       - run: cp data/*.json out/
-      - if: inputs.mode == 'research'
-        run: python -u research.py
+      - if: inputs.mode != 'pilot'
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          python -m unittest -v
+          python -u research.py "$MODE"
       - if: always()
         uses: actions/upload-artifact@v4
         with:

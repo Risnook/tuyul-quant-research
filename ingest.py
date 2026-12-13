@@ -40,7 +40,7 @@ def download():
     for table in ["pump_minutes","corpus_tokens","pump_pools","replay_hours"]:
         print(table,tables.get(table,"")[:2300])
 
-def copy(table,pilot=False):
+def copy(table,pilot=False,keep=None):
     p=sp.Popen([PG,"-a","-t",table,"-f","-",FILE],stdout=sp.PIPE)
     n=part=0
     folder=ROOT/table
@@ -51,6 +51,9 @@ def copy(table,pilot=False):
             if m: break
         else: raise ValueError("No COPY "+table)
         cols=[x.strip('"') for x in m[1].decode().split(", ")]
+        take=[cols.index(k) for k in keep] if keep else None
+        width=len(cols)
+        if keep: cols=keep
         rows=[]
         def flush():
             nonlocal part
@@ -66,7 +69,8 @@ def copy(table,pilot=False):
         for line in p.stdout:
             if line==b'\\.\n': break
             row=line.rstrip(b"\n").split(b"\t")
-            assert len(row)==len(cols)
+            assert len(row)==width
+            if take: row=[row[i] for i in take]
             rows.append(row)
             n+=1
             if pilot and n==5000:
@@ -78,7 +82,7 @@ def copy(table,pilot=False):
                 if part%20==0: print(table,n)
         else: raise ValueError("Truncated COPY")
         if rows: flush()
-        assert not p.stdout.read().count(b"COPY public.") and p.wait()==0 and n>0
+        assert not p.stdout.read().count(b"COPY public.") and p.wait()==0 and (n>0 or os.environ.get("EXTRA"))
     print("Finished",table,n,part)
     return n
 
@@ -87,6 +91,12 @@ if __name__=="__main__":
     Path("out").mkdir(exist_ok=True)
     download()
     assert copy("pump_minutes",True)==5000
+    if os.environ.get("EXTRA"):
+        extra={"token_stats":copy("token_stats",keep=["mint","ts","mcap","liquidity_usd","holder_count"]),
+               "replay_hours":copy("replay_hours"),"mature_days":copy("mature_days")}
+        manifest("extra",extra)
+        Path(FILE).unlink()
+        raise SystemExit
     counts={t:copy(t) for t in ("corpus_tokens","pump_minutes")}
     manifest("counts",counts)
     Path(FILE).unlink()
