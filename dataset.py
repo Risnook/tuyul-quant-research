@@ -46,11 +46,29 @@ def prepare():
     if b.skill_buy.notna().any():
         vals=b.skill_buy.str.strip('{}').str.split(',')
         audit['skill_lengths']=vals.str.len().value_counts().to_dict()
-        b['smart']=pd.to_numeric(vals.str[-1].where(vals.str.len()==10),errors='coerce')
+        b['smart']=pd.to_numeric(vals.str[9].where(vals.str.len()==11),errors='coerce')
     b.drop(columns='skill_buy',inplace=True)
     b=b.sort_values('ts')
-    stats=table('token_stats')
-    audit['stats_rows']=len(stats)
+    # Filter stats in batches so the runner never expands all historical JSON snapshots.
+    frames=[]
+    daily=[]
+    mints=set(b.mint)
+    for file in sorted(Path('data/token_stats').glob('*.parquet')):
+        chunk=pd.read_parquet(file)
+        chunk['ts']=clock(chunk.ts.str.decode('utf8'))
+        dates=chunk.ts.dt.floor('D')
+        daily.append(dates.value_counts())
+        chunk=chunk[chunk.ts.between(pd.Timestamp(int(b.ts.min()-30),unit='m',tz='UTC'),
+                                    pd.Timestamp(int(b.ts.max()),unit='m',tz='UTC'))].copy()
+        for x in ['mint','mcap','liquidity_usd','holder_count']:
+            if chunk[x].notna().any():chunk[x]=chunk[x].str.decode('utf8')
+        chunk=chunk[chunk.mint.isin(mints)]
+        if len(chunk):frames.append(chunk)
+    stats=pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()
+    del frames
+    if daily:pd.concat(daily).groupby(level=0).sum().sort_index().to_csv('out/stats_by_day.csv')
+    audit['stats_rows']=json.load(open('data/extra.json'))['token_stats']
+    audit['stats_in_range']=len(stats)
     if len(stats):
         stats['obs']=clock(stats.ts).dt.ceil('min').astype('int64')//60000000000
         stats=stats.loc[~stats.duplicated(['mint','obs'],False)&(stats.obs>0)].sort_values('obs')

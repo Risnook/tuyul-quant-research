@@ -51,7 +51,7 @@ class SignalTests(unittest.TestCase):
         from signals import indicators
         b=candles()
         b['grad']=0
-        for col in ['buy','sell','nb','ns','smart','wash','insider','buyers','top']:
+        for col in ['buy','sell','nb','ns','smart','wash','insider','buyers','top','reserve','mcap','liquidity_usd']:
             b[col]=1.
         b['c']=1+.01*np.sin(b.ts)
         a=indicators(b)[0]
@@ -59,3 +59,24 @@ class SignalTests(unittest.TestCase):
         b.loc[45:,'c']=90
         z=indicators(b)[0]
         pd.testing.assert_frame_equal(a.iloc[:45],z.iloc[:45])
+
+    def test_v2_exact_clock_and_no_gap_crossing(self):
+        from signals import indicators
+        b=candles()
+        b['grad']=3
+        for col in ['buy','sell','nb','ns','smart','wash','insider','buyers','top','reserve','mcap','liquidity_usd']:
+            b[col]=1.
+        b['nb']=4
+        b['sell']=30
+        b.loc[5,'h']=2
+        b.loc[17,'c']=.7
+        b.loc[17,'l']=.69
+        self.assertEqual(np.flatnonzero(indicators(b)[1]['Pullback V2']).tolist(),[17])
+        b.loc[10:,'seg']=1
+        self.assertFalse(indicators(b)[1]['Pullback V2'].any())
+
+    def test_cutoff(self):
+        from study import evaluate
+        t=Tape(candles())
+        cfg=('x',1,'time15',4)
+        self.assertEqual(evaluate(t,{'x':np.array([0,1])},0,16,cfg)['n'],1)
