@@ -1,9 +1,9 @@
-name: TUYUL Wallet Intelligence ML V1
+name: TUYUL Wallet Intelligence ML V1.2
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Probe credentials and Solana support, or collect a bounded research pilot
+        description: Probe Helius and MadeOnSol, or collect bounded KOL research
         type: choice
         options: [probe, pilot]
         default: probe
@@ -25,15 +25,15 @@ jobs:
         with:
           python-version: '3.12'
       - name: Offline unit tests
-        run: python -m unittest discover -s wallet_intelligence -p 'test_*.py' -v
-      - name: Read-only OKX research
+        run: |
+          python -m unittest discover -s wallet_intelligence -p 'test_*.py' -v
+          python -m unittest ml_scanner.test_free_sources -v
+      - name: Read-only free provider research
         env:
-          OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
-          OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
-          OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
-          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
+          MADEONSOL_API_KEY: ${{ secrets.MADEONSOL_API_KEY }}
           RUN_MODE: ${{ inputs.mode }}
-        run: python -m wallet_intelligence.engine --mode "$RUN_MODE"
+        run: python -m wallet_intelligence.free_pilot --mode "$RUN_MODE"
       - name: Upload research report
         if: always()
         uses: actions/upload-artifact@v4

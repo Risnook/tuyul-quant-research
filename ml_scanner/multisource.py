@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from ml_scanner import scanner as core
 from ml_scanner import entry_timing as timing
 from ml_scanner import okx_source
+from ml_scanner import free_sources as free
 
 DEX="https://api.dexscreener.com"
 GECKO=core.ROOT
@@ -487,11 +488,17 @@ def clients(chart_limit,limit,minutes=12):
     end=time.monotonic()+minutes*60
     return (Client(DEX,1.2,42,end),Client(GECKO,16,chart_limit+limit+4,end),Client(RPC,1.5,2*chart_limit+4,end),Client(PUMPDATA,12,12,end))
 
-def scan(limit,cap,chart_limit,supplied=None,extra_mints=None,okx_enabled=False):
+def scan(limit,cap,chart_limit,supplied=None,extra_mints=None,okx_enabled=False,free_enabled=False):
+    if okx_enabled:raise Invalid('OKX_DISABLED_V18')
     dex,gecko,rpc,pump=clients(chart_limit,limit)
     errors=[]
     okx=okx_source.Client(gecko.deadline) if okx_enabled else None
     leaders=None
+    made=free.Client('madeonsol',3,gecko.deadline) if free_enabled else None
+    helius=free.Client('helius',9,gecko.deadline) if free_enabled else None
+    feed_sample=[]
+    if free_enabled and (not made.blocked or not helius.blocked):
+        gecko.deadline-=75
     if okx and okx.blocked:
         errors.append('OKX: '+okx.blocked)
     if okx and not okx.blocked:
@@ -501,6 +508,11 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None,okx_enabled=False)
     source_groups=gecko_discovery(gecko,errors) if not supplied else {}
     if okx and not okx.blocked and not supplied:
         source_groups.update(okx_source.discovery(okx,errors))
+    if made and not made.blocked:
+        try:
+            feed_sample=[t for r in free.rows(free.feed(made,action='buy'),'trades') if (t:=free.trade(r)) is not None and t['ts']<=int(time.time()*1000)]
+            if not supplied:source_groups['MADEONSOL_KOL_FEED_DELAYED']=list(dict.fromkeys(t['mint'] for t in feed_sample))
+        except free.Blocked as e:errors.append('MadeOnSol: '+str(e))
     source_coverage={}
     pools,raw,seeds=discover(dex,cap,supplied or [],seed_list,errors,manual_mints=extra_mints,source_groups=source_groups,coverage=source_coverage)
     selected,ranking_audit=shortlist(pools,chart_limit,manual=bool(supplied))
@@ -620,6 +632,23 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None,okx_enabled=False)
             diagnosed.add(row['ca'])
             end=int((time.time()-75)//60)*60
             row['okx_diagnostic']=okx_source.diagnose(okx,row,end,leaders)
+    # Bounded diagnostics only: delayed KOL feed and pool-address activity cannot substitute for exact SOL flow.
+    free_seen=set()
+    if free_enabled:
+        for row in priority:
+            if len(free_seen)>=3:break
+            if row.get('status')!='WAIT' or row['ca'] in free_seen:continue
+            free_seen.add(row['ca'])
+            sample=[t for t in feed_sample if t['mint']==row['ca']]
+            d={'scope':'DIAGNOSTIC_ONLY','kol_feed_delay':'FREE_TIER_DELAYED','sample_count':len(sample),'sample_unique_buyers':len({t['wallet'] for t in sample}),'sample_latest_trade_ms':max((t['ts'] for t in sample),default=None),'smart_proxy':'SMART_PROXY_UNAVAILABLE'}
+            if helius and not helius.blocked:
+                try:
+                    d['pool_activity']=free.pool_sample(helius,row['pool'])
+                    if sample:
+                        t=max(sample,key=lambda x:x['ts'])
+                        d['transaction_sample']=free.tx_sample(helius,t['sig'],t['wallet'],t['mint'],row['pool'])
+                except free.Blocked as e:d['blocker']=str(e)
+            row['free_diagnostic']=d
     now=time.time()
     for row in rows:
         row.setdefault("timing_phase","NOT_CHECKED")
@@ -636,7 +665,7 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None,okx_enabled=False)
         x["snapshot_age_at_finish_sec"]=round(now-core.timestamp(x["window_end_utc"]),1)
         x["freshness_at_finish"]="WITHIN_240S" if x["snapshot_age_at_finish_sec"]<=240 else "STALE_RECHECK"
     matches.sort(key=lambda x:(x["freshness_at_finish"]=="WITHIN_240S",x["level"]=="V3_STRICT",x["volume_sol5m"]),reverse=True)
-    report={"version":"1.7","source":[DEX,GECKO,RPC,PUMPDATA]+([okx_source.HOST] if okx else []),"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
+    report={"version":"1.8","source":[DEX,GECKO,RPC,PUMPDATA]+([free.MADE_HOST,free.HELIUS_HOST] if free_enabled else []),"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
             "raw_discovery":raw,"seed_mints":seeds,"unique_pools":len(pools),"unique_mints":len({p["ca"] for p in pools.values()}),
             "selected":len(selected),"ranked_mints":len(ranking_audit),"ranking_audit":ranking_audit,
             "discovery_source_coverage":source_coverage,
@@ -648,13 +677,14 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None,okx_enabled=False)
             "entry_timing":{"phase_counts":dict(Counter(p["timing_current_phase"] for p in rows)),
                 "refresh_attempts":refresh_attempts,"refresh_fetched":refresh_success,
                 "reserved_gecko_calls":2*refresh_count,"gecko_total_budget":total_budget,
-                "watchlist":[{k:v for k,v in p.items() if k.startswith("timing_") or k.startswith("anchor_") or k.startswith("okx_") or k in ("name","ca","pool","chart","level","status","reason","entry_formula_status","liquidity_usd","market_cap_usd","discovery_volume5m_usd")} for p in watchlist],
+                "watchlist":[{k:v for k,v in p.items() if k.startswith("timing_") or k.startswith("anchor_") or k.startswith("okx_") or k.startswith("free_") or k in ("name","ca","pool","chart","level","status","reason","entry_formula_status","liquidity_usd","market_cap_usd","discovery_volume5m_usd")} for p in watchlist],
                 "smart_proxy":"UNAVAILABLE","parent_gates":"NOT_CHECKED","paper_signals":0},
             "ranking_lanes":{lane:{"selected":sum(p["rank_lane"]==lane for p in selected),
                 "chart_or_full":sum(x.get("rank_lane")==lane and x["stage"] in ("CHART","FULL") for x in rows),
                 "full":sum(x.get("rank_lane")==lane and x["stage"]=="FULL" for x in rows),
                 "matches":sum(x.get("rank_lane")==lane for x in matches)} for lane in ("REVERSAL","LEGACY_CONTROL","MANUAL")},
-            "chart_attempts":chart,"full_attempts":full,"calls":sum(c.calls for c in (dex,gecko,rpc,pump))+(okx.calls if okx else 0),
+            "chart_attempts":chart,"full_attempts":full,"calls":sum(c.calls for c in (dex,gecko,rpc,pump))+(okx.calls if okx else 0)+(made.calls+helius.calls if free_enabled else 0),
+            "free_sources":{"enabled":free_enabled,"diagnosed_mints":len(free_seen),"madeonsol":made.report() if made else None,"helius":helius.report() if helius else None,"scope":"DIAGNOSTIC_ONLY"},
             "okx":{"enabled":okx_enabled,"calls":okx.calls if okx else 0,"budget":okx_source.BUDGET,"diagnosed_mints":len(diagnosed),"scope":"DIAGNOSTIC_ONLY","smart_proxy":"UNAVAILABLE","leaderboard_sample_size":len(leaders) if leaders is not None else None,"blocker":okx.blocked if okx else None,"diagnostic":getattr(okx,"diagnostic",None)},
             "providers":{k:{"calls":c.calls,"cache_hits":c.hits,"blocked":c.blocked} for k,c in zip(("dex","gecko","rpc","pumpdata"),(dex,gecko,rpc,pump))} | ({"okx":{"calls":okx.calls,"cache_hits":0,"blocked":okx.blocked,"diagnostic":getattr(okx,"diagnostic",None)}} if okx else {}),
             "strict":sum(x["level"]=="V3_STRICT" for x in matches),"standard_only":sum(x["level"]=="V2_STANDARD" for x in matches),
@@ -704,7 +734,7 @@ def main():
     ap.add_argument("--mints",default="")
     ap.add_argument("--out",default="ml_scanner_out")
     ap.add_argument("--probe",action="store_true")
-    ap.add_argument("--okx",action="store_true",help="Enable only after checking remaining OKX free quota")
+    ap.add_argument("--free-sources",action="store_true",help="Enable Helius and MadeOnSol after checking free quota")
     args=ap.parse_args()
     if args.probe:
         probe()
@@ -715,7 +745,7 @@ def main():
         return a
     pools,mints=addresses(args.pools),addresses(args.mints)
     if len(pools)>args.chart_limit or len(mints)>args.discovery_limit:ap.error("input exceeds budget")
-    core.save(*scan(args.limit,args.discovery_limit,args.chart_limit,pools,mints,okx_enabled=args.okx),Path(args.out))
+    core.save(*scan(args.limit,args.discovery_limit,args.chart_limit,pools,mints,free_enabled=args.free_sources),Path(args.out))
 
 if __name__=="__main__":
     main()

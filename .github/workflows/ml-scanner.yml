@@ -1,4 +1,4 @@
-name: TUYUL ML Screener V1.7
+name: TUYUL ML Screener V1.8
 on:
   workflow_dispatch:
     inputs:
@@ -17,8 +17,8 @@ on:
         type: choice
         options: ['20','50','100']
         default: '20'
-      okx:
-        description: Enable OKX only after verifying sufficient free quota and no paid overage
+      free_sources:
+        description: Enable Helius and MadeOnSol after verifying free quota; OKX disabled
         type: choice
         options: ['off','on']
         default: 'off'
@@ -53,13 +53,12 @@ jobs:
           CHART_LIMIT: ${{ inputs.chart_limit }}
           MINTS: ${{ inputs.mints }}
           POOLS: ${{ inputs.pools }}
-          OKX_ENABLED: ${{ inputs.okx }}
-          OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
-          OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
-          OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
+          FREE_ENABLED: ${{ inputs.free_sources }}
+          HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
+          MADEONSOL_API_KEY: ${{ secrets.MADEONSOL_API_KEY }}
         run: |
           args=()
-          if [ "$OKX_ENABLED" = on ]; then args+=(--okx); fi
+          if [ "$FREE_ENABLED" = on ]; then args+=(--free-sources); fi
           python -m ml_scanner.multisource --mints "$MINTS" --limit "$LIMIT" --discovery-limit "$DISCOVERY_LIMIT" --chart-limit "$CHART_LIMIT" --pools "$POOLS" "${args[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
