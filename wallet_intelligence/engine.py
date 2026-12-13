@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, HTTPRedirectHandler, build_opener
+from ml_scanner import okx_diagnostic
 
 HOST = 'https://web3.okx.com'
 PREFIX = '/api/v6/dex/market/'
@@ -45,6 +46,7 @@ class Client:
         self.calls = 0
         self.last = 0.0
         self.stop = None
+        self.diagnostic = None
         self.opener = build_opener(NoRedirect())
 
     def get(self, endpoint, **params):
@@ -58,19 +60,25 @@ class Client:
         req = Request(HOST + path, method='GET', headers={'OK-ACCESS-KEY': self.key, 'OK-ACCESS-SIGN': signature(self.secret, stamp, path), 'OK-ACCESS-PASSPHRASE': self.phrase, 'OK-ACCESS-TIMESTAMP': stamp})
         self.calls += 1
         self.last = time.monotonic()
+        headers, status, body = None, None, b''
+        redactions = (self.key, self.secret, self.phrase, req.get_header('Ok-access-sign'))
         try:
             with self.opener.open(req, timeout=10) as response:
+                headers, status = response.headers, response.status
                 body = response.read(8_000_001)
                 if len(body) > 8_000_000:
                     raise Blocked('RESPONSE_TOO_LARGE')
                 data = json.loads(body)
             if not isinstance(data, dict) or str(data.get('code')) != '0' or 'data' not in data:
-                raise Blocked('API_NON_SUCCESS')
+                self.stop = 'API_NON_SUCCESS'
+                raise Blocked(self.stop)
             return data['data']
         except HTTPError as exc:
             self.stop = 'HTTP_' + str(exc.code)
-        except (URLError, TimeoutError, OSError, ValueError, Blocked):
-            self.stop = 'API_OR_NETWORK_ERROR'
+            self.diagnostic = okx_diagnostic.from_http_error(endpoint, exc, redactions)
+        except (URLError, TimeoutError, OSError, ValueError, Blocked, RecursionError):
+            self.stop = self.stop or 'API_OR_NETWORK_ERROR'
+            self.diagnostic = okx_diagnostic.evidence(endpoint, status, headers, body, redactions)
         raise Blocked(self.stop)
 
 
@@ -286,6 +294,7 @@ def run(client, mode, now):
     except Blocked as exc:
         report['blocker'] = str(exc)
     report['calls'] = client.calls
+    report['okx_diagnostic'] = getattr(client, 'diagnostic', None)
     report['feature_rows'] = len(raw['features'])
     report['research'] = fit(raw['features'])
     return report, raw

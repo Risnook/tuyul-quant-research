@@ -27,3 +27,7 @@ Sources:
 - https://web3.okx.com/onchainos/dev-docs/market/market-candlesticks-history
 
 Offline test command: python -m unittest discover -s wallet_intelligence -p 'test_*.py' -v
+
+
+## OKX Diagnostic V1.1
+Both clients stop on provider rejection, unchanged endpoint allowlists, budgets, credentials, host and no retry/redirect policy. The report stores only response kind, HTTP status, a bounded numeric API code, strictly formatted correlation ID (allowlisted headers or JSON keys), numeric Retry-After seconds, endpoint without query, and classification. No raw body/message/headers/credentials are logged. HTML vs JSON 403 is evidence of response type only, not proof of WAF, IP restrictions or permission failures. Unknown or unparseable fields stay null. Use the request ID with OKX support if available. Existing reports and gates unchanged; no billing or provider bypass. Do not re-run a blocked endpoint until the operator has addressed the restriction.

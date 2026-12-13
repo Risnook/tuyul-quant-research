@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, HTTPRedirectHandler, build_opener
+from ml_scanner import okx_diagnostic
 
 HOST = 'https://web3.okx.com'
 PREFIX = '/api/v6/dex/market/'
@@ -44,6 +45,7 @@ class Client:
         self.calls = 0
         self.last = -1e9
         self.blocked = None
+        self.diagnostic = None
         self.credentials = credentials if credentials is not None else tuple(os.environ.get(k, '') for k in ('OKX_API_KEY', 'OKX_SECRET_KEY', 'OKX_PASSPHRASE'))
         if not all(self.credentials):
             self.blocked = 'MISSING_CREDENTIALS'
@@ -66,20 +68,26 @@ class Client:
         req = Request(HOST + path, method='GET', headers={'OK-ACCESS-KEY':key, 'OK-ACCESS-SIGN':sign(secret, stamp, path), 'OK-ACCESS-PASSPHRASE':phrase, 'OK-ACCESS-TIMESTAMP':stamp})
         self.calls += 1
         self.last = time.monotonic()
+        headers, status, body = None, None, b''
+        redactions = (*self.credentials, req.get_header('Ok-access-sign'))
         try:
             with self.opener.open(req, timeout=10) as response:
+                headers, status = response.headers, response.status
                 body = response.read(8_000_001)
             if len(body) > 8_000_000:
                 raise ValueError('size')
             data = json.loads(body)
             if not isinstance(data, dict) or str(data.get('code')) != '0' or not isinstance(data.get('data'), list):
                 self.blocked = 'API_NON_SUCCESS_OR_SCHEMA'
+                self.diagnostic = okx_diagnostic.evidence(endpoint, status, headers, body, redactions)
                 raise Unavailable(self.blocked)
             return data['data']
         except HTTPError as exc:
             self.blocked = 'HTTP_' + str(exc.code)
-        except (URLError, TimeoutError, OSError, ValueError):
+            self.diagnostic = okx_diagnostic.from_http_error(endpoint, exc, redactions)
+        except (URLError, TimeoutError, OSError, ValueError, RecursionError):
             self.blocked = 'NETWORK_OR_SCHEMA'
+            self.diagnostic = okx_diagnostic.evidence(endpoint, status, headers, body, redactions)
         raise Unavailable(self.blocked)
 
 
