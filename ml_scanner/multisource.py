@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from ml_scanner import scanner as core
 from ml_scanner import entry_timing as timing
+from ml_scanner import okx_source
 
 DEX="https://api.dexscreener.com"
 GECKO=core.ROOT
@@ -67,7 +68,7 @@ class Client:
         time.sleep(delay)
         self.last=time.monotonic()
         self.calls+=1
-        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.6"}
+        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.7"}
         if payload is not None:
             headers["Content-Type"]="application/json"
         try:
@@ -486,11 +487,20 @@ def clients(chart_limit,limit,minutes=12):
     end=time.monotonic()+minutes*60
     return (Client(DEX,1.2,42,end),Client(GECKO,16,chart_limit+limit+4,end),Client(RPC,1.5,2*chart_limit+4,end),Client(PUMPDATA,12,12,end))
 
-def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
+def scan(limit,cap,chart_limit,supplied=None,extra_mints=None,okx_enabled=False):
     dex,gecko,rpc,pump=clients(chart_limit,limit)
     errors=[]
+    okx=okx_source.Client(gecko.deadline) if okx_enabled else None
+    leaders=None
+    if okx and okx.blocked:
+        errors.append('OKX: '+okx.blocked)
+    if okx and not okx.blocked:
+        # Keep the original global deadline and legacy call caps; reserve time for bounded diagnostics.
+        gecko.deadline-=75
     seed_list=extra_discovery(pump,errors) if not supplied else []
     source_groups=gecko_discovery(gecko,errors) if not supplied else {}
+    if okx and not okx.blocked and not supplied:
+        source_groups.update(okx_source.discovery(okx,errors))
     source_coverage={}
     pools,raw,seeds=discover(dex,cap,supplied or [],seed_list,errors,manual_mints=extra_mints,source_groups=source_groups,coverage=source_coverage)
     selected,ranking_audit=shortlist(pools,chart_limit,manual=bool(supplied))
@@ -593,6 +603,23 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
             row["timing_refresh"]="INCOMPLETE"
             row["timing_reason"]=str(e)
             errors.append("entry timing "+row["pool"]+": "+str(e))
+    # OKX mint-wide evidence is quarantined from the legacy hard gates and timing fields.
+    diagnosed=set()
+    if okx and not okx.blocked:
+        pending=[r for r in priority if r.get('status')=='WAIT']
+        if pending:
+            try:
+                leaders=okx_source.leaderboard(okx)
+            except okx_source.Unavailable as e:
+                errors.append('OKX leaderboard: '+str(e))
+        for row in pending:
+            if okx.blocked or len(diagnosed)>=3 or okx.calls>=okx_source.BUDGET or time.monotonic()+10>=okx.deadline:
+                break
+            if row['ca'] in diagnosed:
+                continue
+            diagnosed.add(row['ca'])
+            end=int((time.time()-75)//60)*60
+            row['okx_diagnostic']=okx_source.diagnose(okx,row,end,leaders)
     now=time.time()
     for row in rows:
         row.setdefault("timing_phase","NOT_CHECKED")
@@ -609,7 +636,7 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
         x["snapshot_age_at_finish_sec"]=round(now-core.timestamp(x["window_end_utc"]),1)
         x["freshness_at_finish"]="WITHIN_240S" if x["snapshot_age_at_finish_sec"]<=240 else "STALE_RECHECK"
     matches.sort(key=lambda x:(x["freshness_at_finish"]=="WITHIN_240S",x["level"]=="V3_STRICT",x["volume_sol5m"]),reverse=True)
-    report={"version":"1.6","source":[DEX,GECKO,RPC,PUMPDATA],"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
+    report={"version":"1.7","source":[DEX,GECKO,RPC,PUMPDATA]+([okx_source.HOST] if okx else []),"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
             "raw_discovery":raw,"seed_mints":seeds,"unique_pools":len(pools),"unique_mints":len({p["ca"] for p in pools.values()}),
             "selected":len(selected),"ranked_mints":len(ranking_audit),"ranking_audit":ranking_audit,
             "discovery_source_coverage":source_coverage,
@@ -621,14 +648,15 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
             "entry_timing":{"phase_counts":dict(Counter(p["timing_current_phase"] for p in rows)),
                 "refresh_attempts":refresh_attempts,"refresh_fetched":refresh_success,
                 "reserved_gecko_calls":2*refresh_count,"gecko_total_budget":total_budget,
-                "watchlist":[{k:v for k,v in p.items() if k.startswith("timing_") or k.startswith("anchor_") or k in ("name","ca","pool","chart","level","status","reason","entry_formula_status","liquidity_usd","market_cap_usd","discovery_volume5m_usd")} for p in watchlist],
+                "watchlist":[{k:v for k,v in p.items() if k.startswith("timing_") or k.startswith("anchor_") or k.startswith("okx_") or k in ("name","ca","pool","chart","level","status","reason","entry_formula_status","liquidity_usd","market_cap_usd","discovery_volume5m_usd")} for p in watchlist],
                 "smart_proxy":"UNAVAILABLE","parent_gates":"NOT_CHECKED","paper_signals":0},
             "ranking_lanes":{lane:{"selected":sum(p["rank_lane"]==lane for p in selected),
                 "chart_or_full":sum(x.get("rank_lane")==lane and x["stage"] in ("CHART","FULL") for x in rows),
                 "full":sum(x.get("rank_lane")==lane and x["stage"]=="FULL" for x in rows),
                 "matches":sum(x.get("rank_lane")==lane for x in matches)} for lane in ("REVERSAL","LEGACY_CONTROL","MANUAL")},
-            "chart_attempts":chart,"full_attempts":full,"calls":sum(c.calls for c in (dex,gecko,rpc,pump)),
-            "providers":{k:{"calls":c.calls,"cache_hits":c.hits,"blocked":c.blocked} for k,c in zip(("dex","gecko","rpc","pumpdata"),(dex,gecko,rpc,pump))},
+            "chart_attempts":chart,"full_attempts":full,"calls":sum(c.calls for c in (dex,gecko,rpc,pump))+(okx.calls if okx else 0),
+            "okx":{"enabled":okx_enabled,"calls":okx.calls if okx else 0,"budget":okx_source.BUDGET,"diagnosed_mints":len(diagnosed),"scope":"DIAGNOSTIC_ONLY","smart_proxy":"UNAVAILABLE","leaderboard_sample_size":len(leaders) if leaders is not None else None,"blocker":okx.blocked if okx else None},
+            "providers":{k:{"calls":c.calls,"cache_hits":c.hits,"blocked":c.blocked} for k,c in zip(("dex","gecko","rpc","pumpdata"),(dex,gecko,rpc,pump))} | ({"okx":{"calls":okx.calls,"cache_hits":0,"blocked":okx.blocked}} if okx else {}),
             "strict":sum(x["level"]=="V3_STRICT" for x in matches),"standard_only":sum(x["level"]=="V2_STANDARD" for x in matches),
             "fresh_matches":sum(x["freshness_at_finish"]=="WITHIN_240S" for x in matches),"stale_matches":sum(x["freshness_at_finish"]=="STALE_RECHECK" for x in matches),
             "wait":sum(x["status"]=="WAIT" for x in rows),"filter_fail":sum(x["status"]=="FILTER_FAIL" for x in rows),
@@ -676,6 +704,7 @@ def main():
     ap.add_argument("--mints",default="")
     ap.add_argument("--out",default="ml_scanner_out")
     ap.add_argument("--probe",action="store_true")
+    ap.add_argument("--okx",action="store_true",help="Enable only after checking remaining OKX free quota")
     args=ap.parse_args()
     if args.probe:
         probe()
@@ -686,7 +715,7 @@ def main():
         return a
     pools,mints=addresses(args.pools),addresses(args.mints)
     if len(pools)>args.chart_limit or len(mints)>args.discovery_limit:ap.error("input exceeds budget")
-    core.save(*scan(args.limit,args.discovery_limit,args.chart_limit,pools,mints),Path(args.out))
+    core.save(*scan(args.limit,args.discovery_limit,args.chart_limit,pools,mints,okx_enabled=args.okx),Path(args.out))
 
 if __name__=="__main__":
     main()
