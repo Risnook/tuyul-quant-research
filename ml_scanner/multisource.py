@@ -1,0 +1,346 @@
+"""Multi-source experimental watchlist. No trading, signing or scheduled scans."""
+import argparse
+import base64
+import hashlib
+import json
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+from ml_scanner import scanner as core
+
+DEX="https://api.dexscreener.com"
+GECKO=core.ROOT
+RPC="https://api.mainnet.solana.com"
+PUMP="pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+CPMM="CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+SPL="TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+ALPH="123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+Invalid=core.Invalid
+RateStop=core.RateStop
+
+def b58(b):
+    n=int.from_bytes(b,"big")
+    s=""
+    while n:
+        n,r=divmod(n,58)
+        s=ALPH[r]+s
+    return "1"*(len(b)-len(b.lstrip(b"\0")))+s
+
+def discriminator(name):
+    return hashlib.sha256(("account:"+name).encode()).digest()[:8]
+
+class Client:
+    def __init__(self,root,interval,budget,deadline):
+        self.root=root
+        self.interval=interval
+        self.budget=budget
+        self.deadline=deadline
+        self.last=None
+        self.calls=0
+        self.hits=0
+        self.blocked=None
+        self.cache={}
+    def call(self,path="",params=None,body=None,ttl=0):
+        url=self.root+path+("?" + urlencode(params) if params else "")
+        payload=json.dumps(body,sort_keys=True).encode() if body is not None else None
+        key=(url,payload)
+        now=time.monotonic()
+        if self.blocked:
+            raise RateStop(self.blocked)
+        if ttl and key in self.cache:
+            saved,data=self.cache[key]
+            if now-saved<=ttl:
+                self.hits+=1
+                return data
+        if self.calls>=self.budget:
+            raise RateStop("request budget exhausted")
+        delay=max(0,self.interval-(now-self.last)) if self.last is not None else 0
+        if now+delay+15>=self.deadline:
+            raise RateStop("wall-clock budget exhausted")
+        time.sleep(delay)
+        self.last=time.monotonic()
+        self.calls+=1
+        headers={"Accept":"application/json","User-Agent":"TUYUL-ML-research/1.2"}
+        if payload is not None:
+            headers["Content-Type"]="application/json"
+        try:
+            with urlopen(Request(url,data=payload,headers=headers),timeout=12) as response:
+                data=json.load(response)
+        except HTTPError as e:
+            if e.code in (403,429):
+                self.blocked="HTTP "+str(e.code)+"; provider stopped; Retry-After="+str(e.headers.get("Retry-After","unknown"))
+                raise RateStop(self.blocked) from e
+            raise Invalid("HTTP "+str(e.code)) from e
+        if isinstance(data,dict) and data.get("error"):
+            err=data["error"]
+            if isinstance(err,dict) and err.get("code") in (429,403,-32005):
+                self.blocked="provider RPC limit/unavailable: "+str(err)
+                raise RateStop(self.blocked)
+            raise Invalid("provider error: "+str(err))
+        if ttl:
+            self.cache[key]=(time.monotonic(),data)
+        return data
+    def rpc(self,method,params=None,ttl=0):
+        return self.call(body={"jsonrpc":"2.0","id":1,"method":method,"params":params or []},ttl=ttl)["result"]
+
+def dex_pair(x):
+    if x.get("chainId")!="solana":
+        raise Invalid("not Solana")
+    base=x["baseToken"]["address"]
+    quote=x["quoteToken"]["address"]
+    pool=x["pairAddress"]
+    if quote!=core.SOL or base==core.SOL or not core.address(base) or not core.address(pool):
+        raise Invalid("unsupported orientation")
+    liq=x.get("liquidity") or {}
+    tx=x.get("txns") or {}
+    return {"pool":pool,"ca":base,"name":str(x["baseToken"].get("symbol",base)),
+            "dex":x.get("dexId",""),"chart":"https://dexscreener.com/solana/"+pool,
+            "liquidity_usd":liq.get("usd"),"market_cap_usd":x.get("marketCap"),"fdv_usd":x.get("fdv"),
+            "discovery_volume5m_usd":(x.get("volume") or {}).get("m5"),
+            "discovery_quote_reserve_proxy":liq.get("quote"),
+            "discovery_buy5m":(tx.get("m5") or {}).get("buys"),
+            "discovery_sell5m":(tx.get("m5") or {}).get("sells"),
+            "discovery_change5m":(x.get("priceChange") or {}).get("m5"),
+            "discovery_retrieved_utc":core.utc(time.time())}
+
+def pool_vault(account,mint):
+    """Verify on-chain program, discriminator, pair identity and vault offset."""
+    owner=account["owner"]
+    data=base64.b64decode(account["data"][0],validate=True)
+    if owner==PUMP and len(data)>=203 and data[:8]==discriminator("Pool"):
+        m0,m1,v0,v1=43,75,139,171
+    elif owner==CPMM and len(data)>=232 and data[:8]==discriminator("PoolState"):
+        m0,m1,v0,v1=168,200,72,104
+    else:
+        raise Invalid("unsupported pool program/layout")
+    a,b=b58(data[m0:m0+32]),b58(data[m1:m1+32])
+    if {a,b}!={mint,core.SOL}:
+        raise Invalid("RPC pool mint mismatch")
+    off=v0 if a==core.SOL else v1
+    vault=b58(data[off:off+32])
+    if not core.address(vault) or vault=="1"*32:
+        raise Invalid("invalid vault")
+    return vault,owner
+
+def vault_amount(account):
+    if account["owner"]!=SPL:
+        raise Invalid("not SPL token vault")
+    p=account["data"]["parsed"]["info"]
+    a=p["tokenAmount"]
+    if p["mint"]!=core.SOL or a["decimals"]!=9 or p.get("state")!="initialized":
+        raise Invalid("not initialized WSOL vault")
+    raw=a["amount"]
+    if not isinstance(raw,str) or not raw.isdigit():
+        raise Invalid("invalid vault amount")
+    return int(raw)/1e9
+
+def reserve_rpc(rpc,p):
+    a=rpc.rpc("getAccountInfo",[p["pool"],{"encoding":"base64","commitment":"confirmed"}],ttl=30)
+    if not a["value"]:
+        raise Invalid("pool account absent")
+    vault,program=pool_vault(a["value"],p["ca"])
+    b=rpc.rpc("getAccountInfo",[vault,{"encoding":"jsonParsed","commitment":"confirmed","minContextSlot":a["context"]["slot"]}],ttl=10)
+    if not b["value"] or b["context"]["slot"]<a["context"]["slot"]:
+        raise Invalid("vault absent or stale slot")
+    return {"reserve_sol":vault_amount(b["value"]),"reserve_vault":vault,
+            "reserve_program":program,"reserve_slot":b["context"]["slot"],
+            "reserve_source":"RPC_WSOL_VAULT_BALANCE","reserve_retrieved_utc":core.utc(time.time()),
+            "reserve_observed_utc":None,"reserve_semantics":"gross WSOL vault; fees not subtracted"}
+
+def chunks(a,n):
+    for i in range(0,len(a),n):
+        yield a[i:i+n]
+
+def discover(dex,cap,supplied,extra_mints,errors):
+    seeds=list(dict.fromkeys(extra_mints))
+    pairs=[]
+    if supplied:
+        for group in chunks(supplied,30):
+            try:
+                r=dex.call("/latest/dex/pairs/solana/"+",".join(group),ttl=20)
+                pairs.extend(x for x in (r.get("pairs") or []) if x.get("pairAddress") in group)
+            except Exception as e:
+                errors.append("DEX manual: "+str(e))
+                if dex.blocked:break
+    else:
+        for path in ("/token-profiles/latest/v1","/token-boosts/latest/v1","/token-boosts/top/v1"):
+            try:
+                r=dex.call(path,ttl=60)
+                if not isinstance(r,list):raise Invalid("seed response not list")
+                seeds.extend(x.get("tokenAddress") for x in r if x.get("chainId")=="solana" and core.address(x.get("tokenAddress")))
+            except Exception as e:
+                errors.append("DEX seeds: "+str(e))
+                if dex.blocked:break
+        seeds=list(dict.fromkeys(seeds))[:cap]
+        for group in chunks(seeds,30):
+            try:
+                r=dex.call("/tokens/v1/solana/"+",".join(group),ttl=20)
+                if not isinstance(r,list):raise Invalid("batch response not list")
+                pairs.extend(x for x in r if (x.get("baseToken") or {}).get("address") in group)
+            except Exception as e:
+                errors.append("DEX batch: "+str(e))
+                if dex.blocked:break
+        # Bounded public search supplements promotional feeds; not all-market enumeration.
+        for q in ("SOL","pump","meme"):
+            if len(pairs)>=cap or dex.blocked:break
+            try:
+                r=dex.call("/latest/dex/search",params={"q":q},ttl=30)
+                pairs.extend(r.get("pairs") or [])
+            except Exception as e:
+                errors.append("DEX search: "+str(e))
+                if dex.blocked:break
+    pools={}
+    raw=0
+    for x in pairs:
+        if x.get("chainId")!="solana":continue
+        if raw>=cap:break
+        raw+=1
+        try:
+            p=dex_pair(x)
+            pools[p["pool"]]=p
+        except (Invalid,KeyError,TypeError):
+            continue
+    return pools,raw,len(seeds)
+
+def rank(p):
+    # Soft ranking, not learned criteria: USD snapshots and quote proxy are not hard gates.
+    def f(k):
+        try:return core.num(p.get(k))
+        except Invalid:return -1
+    reserve=f("discovery_quote_reserve_proxy")
+    vol=f("discovery_volume5m_usd")
+    supported=str(p.get("dex","")).lower() in ("pumpswap","pumpfun","raydium")
+    return (supported,reserve>core.RESERVE,vol>0,vol)
+
+def clients(chart_limit,limit,minutes=12):
+    end=time.monotonic()+minutes*60
+    return (Client(DEX,1.2,30,end),Client(GECKO,16,chart_limit+limit,end),Client(RPC,1.5,2*chart_limit+4,end))
+
+def scan(limit,cap,chart_limit,supplied=None,extra_mints=None):
+    dex,gecko,rpc=clients(chart_limit,limit)
+    errors=[]
+    pools,raw,seeds=discover(dex,cap,supplied or [],extra_mints or [],errors)
+    selected=[]
+    seen=set()
+    for p in sorted(pools.values(),key=rank,reverse=True):
+        if p["ca"] in seen:continue
+        seen.add(p["ca"])
+        selected.append(p)
+        if len(selected)>=chart_limit:break
+    rows=[]
+    full=0
+    chart=0
+    for p in selected:
+        row=dict(p,level="NOT_CHECKED",status="WAIT",reason="not checked",stage="NOT_CHECKED",
+                 parent_gates="NOT_CHECKED",live_trading="OFF")
+        rows.append(row)
+        if full>=limit or gecko.blocked or rpc.blocked:
+            row["reason"]="provider stopped or full check budget reached"
+            continue
+        try:
+            # Reserve first to avoid candle/flow requests on unsupported or low-vault pools.
+            row["stage"]="RESERVE"
+            row.update(reserve_rpc(rpc,p))
+            if row["reserve_sol"]<=core.RESERVE:
+                row.update(level="FILTER_FAIL",status="FILTER_FAIL",reason="reserve")
+                continue
+            end=int((time.time()-75)//60)*60
+            path="/pools/"+p["pool"]
+            chart+=1
+            row["stage"]="CHART"
+            c=gecko.call(path+"/ohlcv/minute",params={"aggregate":1,"limit":30,"currency":"token","token":"base","before_timestamp":end,"include_empty_intervals":"false"},ttl=30)
+            bars=c["data"]["attributes"]["ohlcv_list"]
+            dd=core.candle_features(bars,end,time.time())
+            row.update(pullback15m=dd,window_end_utc=core.utc(end))
+            if dd<.15:
+                row.update(level="FILTER_FAIL",status="FILTER_FAIL",reason="pullback")
+                continue
+            full+=1
+            row["stage"]="FULL"
+            t=gecko.call(path+"/trades",params={"trade_volume_in_usd_greater_than":0},ttl=5)["data"]
+            now=time.time()
+            if now-core.timestamp(row["reserve_retrieved_utc"])>120:
+                raise Invalid("reserve retrieval too old for signal")
+            row.update(core.features(bars,t,end,now,p["ca"],row["reserve_sol"]))
+            row["retrieved_utc"]=core.utc(now)
+            row["level"],row["reason"]=core.classify(row)
+            row["status"]="WATCH_PROVISIONAL" if row["level"].startswith("V") else "FILTER_FAIL"
+        except RateStop as e:
+            row["reason"]=str(e)
+            errors.append(str(e))
+            break
+        except Exception as e:
+            row["reason"]=str(e)
+    # Explicitly represent unattempted selections after a provider stop.
+    for p in selected[len(rows):]:
+        rows.append(dict(p,level="NOT_CHECKED",status="WAIT",stage="NOT_CHECKED",reason="provider stopped",parent_gates="NOT_CHECKED",live_trading="OFF"))
+    now=time.time()
+    matches=[x for x in rows if x["status"]=="WATCH_PROVISIONAL"]
+    for x in matches:
+        x["snapshot_age_at_finish_sec"]=round(now-core.timestamp(x["window_end_utc"]),1)
+        x["freshness_at_finish"]="WITHIN_240S" if x["snapshot_age_at_finish_sec"]<=240 else "STALE_RECHECK"
+    matches.sort(key=lambda x:(x["freshness_at_finish"]=="WITHIN_240S",x["level"]=="V3_STRICT",x["volume_sol5m"]),reverse=True)
+    report={"version":"1.2","source":[DEX,GECKO,RPC],"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
+            "raw_discovery":raw,"seed_mints":seeds,"unique_pools":len(pools),"unique_mints":len({p["ca"] for p in pools.values()}),
+            "selected":len(selected),"chart_attempts":chart,"full_attempts":full,"calls":sum(c.calls for c in (dex,gecko,rpc)),
+            "providers":{k:{"calls":c.calls,"cache_hits":c.hits,"blocked":c.blocked} for k,c in zip(("dex","gecko","rpc"),(dex,gecko,rpc))},
+            "strict":sum(x["level"]=="V3_STRICT" for x in matches),"standard_only":sum(x["level"]=="V2_STANDARD" for x in matches),
+            "fresh_matches":sum(x["freshness_at_finish"]=="WITHIN_240S" for x in matches),"stale_matches":sum(x["freshness_at_finish"]=="STALE_RECHECK" for x in matches),
+            "wait":sum(x["status"]=="WAIT" for x in rows),"filter_fail":sum(x["status"]=="FILTER_FAIL" for x in rows),
+            "errors":errors,"ready":"NOT_CHECKED","paper_entries":0,"validation":"EXPERIMENTAL_NOT_VALIDATED"}
+    return report,rows,matches
+
+def probe():
+    dex,gecko,rpc=clients(2,2,minutes=3)
+    result={}
+    errors=[]
+    pools,raw,seeds=discover(dex,100,[],[],errors)
+    result["DEX"]={"status":"PASS" if pools else "BLOCKED_OR_EMPTY","raw":raw,"pools":len(pools),"seeds":seeds,"errors":errors}
+    try:
+        v=rpc.rpc("getVersion")
+        result["RPC"]={"status":"PASS","version":v}
+    except Exception as e:result["RPC"]={"status":"BLOCKED","error":str(e)}
+    p=next(iter(sorted(pools.values(),key=rank,reverse=True)),None)
+    if p:
+        for label,path,params,key in [
+            ("GECKO_CANDLE","/pools/"+p["pool"]+"/ohlcv/minute",{"aggregate":1,"limit":15,"currency":"token","token":"base"},"candle"),
+            ("GECKO_TRADES","/pools/"+p["pool"]+"/trades",{"trade_volume_in_usd_greater_than":0},"trades")]:
+            try:
+                r=gecko.call(path,params=params)
+                data=r["data"]["attributes"]["ohlcv_list"] if key=="candle" else r["data"]
+                result[label]={"status":"PASS" if isinstance(data,list) and data else "EMPTY","rows":len(data),"pool":p["pool"]}
+            except Exception as e:result[label]={"status":"BLOCKED","error":str(e)}
+        try:
+            result["RPC_RESERVE"]={"status":"PASS",**reserve_rpc(rpc,p)}
+        except Exception as e:result["RPC_RESERVE"]={"status":"BLOCKED_OR_UNSUPPORTED","error":str(e)}
+    else:
+        for label in ("GECKO_CANDLE","GECKO_TRADES","RPC_RESERVE"):
+            result[label]={"status":"NOT_CHECKED","reason":"no supported discovery pool"}
+    print("CONNECTIVITY_JSON="+json.dumps(result,allow_nan=False))
+    return result
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--limit",type=int,default=6,choices=range(1,31))
+    ap.add_argument("--discovery-limit",type=int,default=500,choices=range(1,501))
+    ap.add_argument("--chart-limit",type=int,default=20,choices=range(1,101))
+    ap.add_argument("--pools",default="")
+    ap.add_argument("--mints",default="")
+    ap.add_argument("--out",default="ml_scanner_out")
+    ap.add_argument("--probe",action="store_true")
+    args=ap.parse_args()
+    if args.probe:
+        probe()
+        return
+    def addresses(s):
+        a=list(dict.fromkeys(x.strip() for x in s.split(",") if x.strip()))
+        if any(not core.address(x) for x in a):ap.error("invalid address")
+        return a
+    pools,mints=addresses(args.pools),addresses(args.mints)
+    if len(pools)>args.chart_limit or len(mints)>args.discovery_limit:ap.error("input exceeds budget")
+    core.save(*scan(args.limit,args.discovery_limit,args.chart_limit,pools,mints),Path(args.out))
+
+if __name__=="__main__":
+    main()

@@ -387,13 +387,14 @@ def save(report,rows,candidates,out):
                 w.writerow({k:("'"+v if isinstance(v,str) and v.startswith(("=","+","-","@","\t","\r")) else v)
                             for k,v in row.items()})
     (out/"report.json").write_text(json.dumps(report,indent=2))
-    lines=["# TUYUL ML SCREENER V1.1","READ ONLY / WATCHLIST / LIVE OFF",
+    lines=["# TUYUL ML SCREENER V"+str(report.get("version","1.1")),"READ ONLY / WATCHLIST / LIVE OFF",
            "Candidates are provisional, never entry recommendations.",
            "Raw discovery: "+str(report.get("raw_discovery",0))+"; unique supported pools: "+str(report.get("unique_pools",0))+"; unique mints: "+str(report.get("unique_mints",0)),
            "API calls: "+str(report["calls"])+"; chart attempts: "+str(report.get("chart_attempts",0))+"; full attempts: "+str(report.get("full_attempts",0)),
            "Fresh matches: "+str(report.get("fresh_matches",0))+"; stale snapshots require recheck: "+str(report.get("stale_matches",0)),
            "Strict: "+str(report["strict"])+"; Standard only: "+str(report["standard_only"])+"; WAIT: "+str(report["wait"]),
            "Parent gates NOT_CHECKED. Reserve observation timestamp unavailable.",
+           "Providers: "+json.dumps(report.get("providers",{})),
            ""]
     for x in candidates:
         lines.append("- "+x["level"]+" | CA: "+x["ca"]+" | "+x["freshness_at_finish"]+" | "+x["chart"])
