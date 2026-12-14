@@ -1,4 +1,4 @@
-name: TUYUL Wallet Intelligence ML V1.3.1 Helius-first
+name: TUYUL Wallet Intelligence ML V1.4 Adaptive Pagination
 on:
   workflow_dispatch:
     inputs:

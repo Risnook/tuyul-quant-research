@@ -13,7 +13,10 @@ from wallet_intelligence.engine import fit, wallet_features
 DAY=86400
 PAGE=7
 MAX_WALLETS=10
-MAX_PAGES=6
+MAX_PAGES=6  # legacy history helper default; pilot uses shared adaptive budget
+DISCOVERY_MIN_PAGES=4
+DISCOVERY_MAX_PAGES=12
+INITIAL_WALLET_PAGES=2
 RPC_BUDGET=65
 SPL="TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN22="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
@@ -44,38 +47,68 @@ def tx_identity(tx):
     if not fs.signature(sig) or type(slot) is not int or type(ts) is not int:raise Bad("IDENTITY_UNKNOWN")
     return sig,slot,ts
 
-def history(client,addr,start,end,pages=MAX_PAGES,limit=PAGE,include_tokens=True,descending=False):
-    """Bounded cursor history. A partial result never certifies a whole window."""
-    result=[];seen=set();cursors=set();cursor=None;last_slot=None
-    if not fs.address(addr) or start>=end or not 1<=limit<=PAGE:raise Bad("INVALID_QUERY")
-    for _ in range(pages):
+class HistoryCursor:
+    """One fixed query, resumable cursor; append only completely validated pages."""
+    def __init__(self,addr,start,end,limit=PAGE,include_tokens=True,descending=False):
+        if not fs.address(addr) or start>=end or not 1<=limit<=PAGE:raise Bad("INVALID_QUERY")
+        self.addr=addr;self.start=start;self.end=end;self.limit=limit
+        self.include_tokens=include_tokens;self.descending=descending
+        self.rows=[];self.seen=set();self.cursors=set();self.cursor=None
+        self.last_slot=None;self.last_time=None;self.pages=0;self.status="NOT_CHECKED"
+    @property
+    def pending(self):return self.status in ("NOT_CHECKED","PAGE_LIMIT_PARTIAL")
+    @property
+    def progress(self):
+        if self.last_time is None:return 0.
+        elapsed=self.end-self.last_time if self.descending else self.last_time-self.start
+        return max(0.,min(1.,elapsed/(self.end-self.start)))
+    def step(self,client):
+        if not self.pending:return
+        if client.blocked:self.status="PARTIAL_"+client.blocked;return
+        if client.calls>=min(RPC_BUDGET,client.budget):
+            self.status="PARTIAL_BUDGET_EXHAUSTED";return
+        if time.monotonic()+11>=client.deadline:
+            self.status="PARTIAL_DEADLINE";return
         opts={"transactionDetails":"full","encoding":"jsonParsed","maxSupportedTransactionVersion":1,
-              "sortOrder":"desc" if descending else "asc","commitment":"finalized","limit":limit,
-              "filters":{"blockTime":{"gte":start,"lt":end},"status":"any",
-                         "tokenAccounts":"balanceChanged" if include_tokens else "none"}}
-        if cursor:opts["paginationToken"]=cursor
-        try: data=client.request("getTransactionsForAddress",[addr,opts])
-        except fs.Blocked as e:return result,"PARTIAL_"+str(e)
-        if not isinstance(data,dict) or not isinstance(data.get("data"),list) or len(data["data"])>limit:
-            return result,"SCHEMA_UNKNOWN"
-        page=data["data"]
+              "sortOrder":"desc" if self.descending else "asc","commitment":"finalized","limit":self.limit,
+              "filters":{"blockTime":{"gte":self.start,"lt":self.end},"status":"any",
+                         "tokenAccounts":"balanceChanged" if self.include_tokens else "none"}}
+        if self.cursor:opts["paginationToken"]=self.cursor
+        self.pages+=1
+        try:data=client.request("getTransactionsForAddress",[self.addr,opts])
+        except fs.Blocked as e:self.status="PARTIAL_"+str(e);return
+        if not isinstance(data,dict) or not isinstance(data.get("data"),list) or len(data["data"])>self.limit:
+            self.status="SCHEMA_UNKNOWN";return
+        page=data["data"];seen=set();last_slot=self.last_slot;last_time=self.last_time
         try:
             for tx in page:
                 sig,slot,ts=tx_identity(tx)
-                if sig in seen or not start<=ts<end or (last_slot is not None and (slot>last_slot if descending else slot<last_slot)):
-                    return result,"IDENTITY_OR_ORDER_UNKNOWN"
-                if not isinstance(tx.get("meta"),dict):return result,"META_UNKNOWN"
-                seen.add(sig);last_slot=slot;result.append(tx)
-        except (KeyError,TypeError,IndexError,ValueError,AttributeError):return result,"SCHEMA_UNKNOWN"
+                if sig in self.seen or sig in seen or not self.start<=ts<self.end or (last_slot is not None and (slot>last_slot if self.descending else slot<last_slot)) or (last_time is not None and (ts>last_time if self.descending else ts<last_time)):
+                    self.status="IDENTITY_OR_ORDER_UNKNOWN";return
+                if not isinstance(tx.get("meta"),dict):self.status="META_UNKNOWN";return
+                seen.add(sig);last_slot=slot;last_time=ts
+        except (KeyError,TypeError,IndexError,ValueError,AttributeError):
+            self.status="SCHEMA_UNKNOWN";return
         cursor=data.get("paginationToken")
+        if cursor is not None and (not isinstance(cursor,str) or not re.fullmatch(r"\d+:\d+",cursor) or cursor in self.cursors):
+            self.status="CURSOR_STALLED_OR_UNKNOWN";return
+        if cursor is not None and not page:self.status="EMPTY_PAGE_WITH_CURSOR";return
+        self.rows.extend(page);self.seen.update(seen);self.last_slot=last_slot;self.last_time=last_time
         if cursor is None:
-            # Full last page with absent cursor is ambiguous; reject rather than assume exhaustive.
-            return result,"WINDOW_RETURNED" if len(page)<limit else "FULL_PAGE_NO_CURSOR"
-        if not isinstance(cursor,str) or not re.fullmatch(r"\d+:\d+",cursor) or cursor in cursors:
-            return result,"CURSOR_STALLED_OR_UNKNOWN"
-        cursors.add(cursor)
-        if not page:return result,"EMPTY_PAGE_WITH_CURSOR"
-    return result,"PAGE_LIMIT_PARTIAL"
+            self.status="WINDOW_RETURNED" if len(page)<self.limit else "FULL_PAGE_NO_CURSOR"
+        else:
+            self.cursors.add(cursor);self.cursor=cursor;self.status="PAGE_LIMIT_PARTIAL"
+
+def history(client,addr,start,end,pages=MAX_PAGES,limit=PAGE,include_tokens=True,descending=False):
+    stream=HistoryCursor(addr,start,end,limit,include_tokens,descending)
+    for _ in range(pages):
+        if not stream.pending:break
+        stream.step(client)
+    return stream.rows,stream.status
+
+def can_request(client):
+    return not client.blocked and client.calls<min(RPC_BUDGET,client.budget) and time.monotonic()+11<client.deadline
+
 
 def message(tx):
     msg=tx["transaction"]["message"]
@@ -174,19 +207,45 @@ def safe_swap(tx,wallet):
     except (ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError):return None
 
 def discovery(client,start,end,pool=None):
-    # Sampling before the evaluation window; no future PnL used to choose wallets.
-    rows,status=history(client,pool or cp.SWAP,start,end,pages=2,include_tokens=False,descending=True)
-    wallets={};count=0
-    for tx in rows:
-        try:
-            _,keys=message(tx)
-            w=keys[0]["pubkey"]
-            t=safe_swap(tx,w)
-            if t and (pool is None or t["pool"]==pool):
-                count+=1
-                wallets.setdefault(w,None)
-        except (ValueError,TypeError,KeyError,IndexError,AttributeError):continue
-    return list(wallets)[:MAX_WALLETS],{"source":"PRE_WINDOW_PUMPSWAP_SAMPLE","rows":len(rows),"accepted_swaps":count,"unique_wallets_observed":len(wallets),"history_status":status}
+    # Pre-window only; selection is independent of subsequent outcomes.
+    stream=HistoryCursor(pool or cp.SWAP,start,end,include_tokens=False,descending=True)
+    wallets={};count=0;processed=0
+    # At least four pages if available, up to twelve while under target.
+    while stream.pending and stream.pages<DISCOVERY_MAX_PAGES and can_request(client):
+        stream.step(client)
+        for tx in stream.rows[processed:]:
+            try:
+                _,keys=message(tx)
+                w=keys[0]["pubkey"]
+                t=safe_swap(tx,w)
+                if t and (pool is None or t["pool"]==pool):
+                    count+=1;wallets.setdefault(w,None)
+            except (ValueError,TypeError,KeyError,IndexError,AttributeError):continue
+        processed=len(stream.rows)
+        if stream.pages>=DISCOVERY_MIN_PAGES and len(wallets)>=MAX_WALLETS:break
+    return list(wallets)[:MAX_WALLETS],{"source":"PRE_WINDOW_PUMPSWAP_SAMPLE","rows":len(stream.rows),"accepted_swaps":count,"unique_wallets_observed":len(wallets),"history_status":stream.status,"pages":stream.pages,"max_pages":DISCOVERY_MAX_PAGES}
+
+def adaptive_histories(client,wallets,start,end):
+    """Two initial pages each, then completion-first using coverage, never PnL."""
+    streams=[HistoryCursor(w,start,end) for w in wallets]
+    for _ in range(INITIAL_WALLET_PAGES):
+        for stream in streams:
+            if not can_request(client):break
+            if stream.pending:stream.step(client)
+    while can_request(client):
+        pending=[(i,stream) for i,stream in enumerate(streams) if stream.pending]
+        if not pending:break
+        # Prefer estimated closeness to boundary; tie-break by fewer pages, then discovery order.
+        # Completion status is still cursor exhaustion, NOT this heuristic.
+        _,stream=max(pending,key=lambda x:(x[1].progress,-x[1].pages,-x[0]))
+        stream.step(client)
+    for stream in streams:
+        if stream.pending:
+            if client.blocked:stream.status="PARTIAL_"+client.blocked
+            elif client.calls>=min(RPC_BUDGET,client.budget):stream.status="PARTIAL_BUDGET_EXHAUSTED"
+            elif time.monotonic()+11>=client.deadline:stream.status="PARTIAL_DEADLINE"
+    return streams
+
 
 def reconstruct(rows,wallet):
     """Conservative observed token-account flat-to-flat episodes, never full wallet PnL."""
@@ -195,6 +254,7 @@ def reconstruct(rows,wallet):
         for a in list(accounts):
             if a in active:
                 del active[a];counts["INVALIDATED_UNKNOWN"]+=1
+    slot_counts=Counter(tx.get("slot") for tx in rows if isinstance(tx,dict))
     for tx in rows:
         try:
             meta=tx["meta"]
@@ -202,6 +262,10 @@ def reconstruct(rows,wallet):
             if meta["err"] is not None:
                 counts["FAILED_TX_EXCLUDED"]+=1;continue
             pre,post=token_balances(tx,wallet)
+            if slot_counts[tx.get("slot")]>1:
+                # Without transaction index, do not infer ordering for multiple successful records in a slot.
+                invalidate(changes(pre,post))
+                counts["AMBIGUOUS_SLOT_ORDER"]+=1;continue
             changed=changes(pre,post)
             t=safe_swap(tx,wallet)
             if not t:
@@ -240,7 +304,7 @@ def metrics(rs):
 
 def run(client,mode,now,days,pool=None):
     end=now-120;start=end-days*DAY;seed_start=start-DAY
-    report=dict(version="1.3.1",page_size=PAGE,status="NOT_VALIDATED",mode=mode,live=False,paper_signals=0,okx="OFF",madeonsol="OFF",
+    report=dict(version="1.4",page_size=PAGE,status="NOT_VALIDATED",mode=mode,live=False,paper_signals=0,okx="OFF",madeonsol="OFF",
                 smart_proxy="SMART_PROXY_UNAVAILABLE",as_of_unix=now,history_start_unix=start,history_end_unix=end,
                 discovery_start_unix=seed_start,discovery_end_unix=start,providers={},wallets_selected=0,wallets_checked=0)
     coverage=Counter();counts=Counter();full=[];partial=[];features=[]
@@ -271,13 +335,21 @@ def run(client,mode,now,days,pool=None):
         else:
             wallets,audit=discovery(client,seed_start,start,pool)
             report["discovery"]=audit;report["wallets_selected"]=len(wallets)
-            for w in wallets:
-                if client.blocked or client.calls>=client.budget or time.monotonic()+10>=client.deadline:break
-                rows,status=history(client,w,start,end)
-                coverage[status]+=1;report["wallets_checked"]+=1
-                batch,c=reconstruct(rows,w);counts.update(c)
+            streams=adaptive_histories(client,wallets,start,end)
+            report["allocation"]={"policy":"INITIAL_TWO_PAGES_THEN_COMPLETION_FIRST","discovery_pages":audit["pages"],
+                "wallet_pages":sum(q.pages for q in streams),"unspent_calls":max(0,min(RPC_BUDGET,client.budget)-client.calls),
+                "wallets_not_checked":sum(q.pages==0 for q in streams),
+                "wallet_windows":[{"ordinal":i+1,"pages":q.pages,"rows":len(q.rows),"status":q.status,
+                    "first_unix":q.rows[0]["blockTime"] if q.rows else None,"last_unix":q.rows[-1]["blockTime"] if q.rows else None,
+                    "boundary_progress_proxy":round(q.progress,4)} for i,q in enumerate(streams)]}
+            for q in streams:
+                coverage[q.status]+=1
+                if not q.pages:continue
+                report["wallets_checked"]+=1
+                rows,status=q.rows,q.status
+                batch,c=reconstruct(rows,q.addr);counts.update(c)
                 # Entire bounded history returned is still provider evidence, not proof of all holdings.
-                if status=="WINDOW_RETURNED" and not c.get("UNPARSED_TX"):
+                if status=="WINDOW_RETURNED" and not c.get("UNPARSED_TX") and not c.get("AMBIGUOUS_SLOT_ORDER"):
                     full.extend(batch)
                     for r in batch:
                         x=wallet_features(batch,r["entry"])

@@ -111,4 +111,55 @@ class Tests(unittest.TestCase):
         self.assertEqual(r["feature_rows"],0)
         self.assertEqual(f.requests[1][1][1]["limit"],7)
 
+    def test_cursor_reuses_pages_without_restarting(self):
+        a=tx(1,"buy",0,10,1000,10);b=tx(2,"sell",10,0,1500,20)
+        f=Fake([{"data":[a],"paginationToken":"1:0"},{"data":[b]}])
+        q=h.HistoryCursor(W,0,30);q.step(f);q.step(f);q.step(f)
+        self.assertEqual((q.status,len(q.rows),f.calls),("WINDOW_RETURNED",2,2))
+        self.assertEqual(f.requests[1][1][1]["paginationToken"],"1:0")
+    def test_invalid_page_atomic(self):
+        a=tx(1,"buy",0,10,1000,10);b=tx(2,"sell",10,0,1500,20)
+        f=Fake([{"data":[a],"paginationToken":"1:0"},{"data":[b,a]}])
+        q=h.HistoryCursor(W,0,30);q.step(f);q.step(f)
+        self.assertEqual((q.status,len(q.rows)),("IDENTITY_OR_ORDER_UNKNOWN",1))
+    def test_discovery_deeper_than_two_pages(self):
+        pages=[{"data":[tx(i,"buy",0,10,1000,i)],"paginationToken":str(i)+":0"} for i in range(12,0,-1)]
+        f=Fake(pages);wallets,audit=h.discovery(f,0,30)
+        self.assertEqual(wallets,[W]);self.assertEqual(audit["pages"],12)
+        self.assertEqual(f.calls,12)
+    def test_budget_reallocated_beyond_six_pages(self):
+        pages=[{"data":[tx(i,"buy",0,10,1000,i)],"paginationToken":str(i)+":0"} for i in range(1,9)]
+        pages.append({"data":[tx(9,"sell",10,0,1500,9)]})
+        f=Fake(pages);f.budget=9
+        q=h.adaptive_histories(f,[W],0,30)[0]
+        self.assertEqual((q.pages,q.status,f.calls),(9,"WINDOW_RETURNED",9))
+    def test_initial_round_and_completion_priority(self):
+        a=tx(1,"buy",0,10,1000,10);b=tx(2,"buy",0,10,1000,20)
+        c=tx(3,"buy",0,10,1000,30);d=tx(4,"buy",0,10,1000,70)
+        f=Fake([{"data":[a],"paginationToken":"1:0"},{"data":[b],"paginationToken":"2:0"},
+                {"data":[c],"paginationToken":"3:0"},{"data":[d],"paginationToken":"4:0"},{"data":[]}])
+        f.budget=5
+        q=h.adaptive_histories(f,[W,M],0,100)
+        self.assertEqual([r[1][0] for r in f.requests],[W,M,W,M,M])
+        self.assertEqual([x.status for x in q],["PARTIAL_BUDGET_EXHAUSTED","WINDOW_RETURNED"])
+    def test_global_cap_even_with_larger_client_budget(self):
+        f=Fake([{"data":[tx(i,"buy",0,10,1000,i)],"paginationToken":str(i)+":0"} for i in range(1,66)])
+        f.budget=100
+        q=h.adaptive_histories(f,[W],0,100)[0]
+        self.assertEqual((f.calls,q.status),(65,"PARTIAL_BUDGET_EXHAUSTED"))
+    def test_ambiguous_same_slot_excluded(self):
+        a=tx(1,"buy",0,10,1000,10);b=tx(2,"sell",10,0,1500,10);b["slot"]=1
+        rs,c=h.reconstruct([a,b],W)
+        self.assertEqual(rs,[]);self.assertEqual(c["AMBIGUOUS_SLOT_ORDER"],2)
+    def test_partial_history_not_training(self):
+        now=10*h.DAY;start=now-120-7*h.DAY
+        seed=tx(1,"buy",0,10,1000,start-1)
+        a=tx(2,"buy",0,10,1000,start+1);b=tx(3,"sell",10,0,1500,start+2)
+        f=Fake([123,{"data":[seed]},{"data":[a,b],"paginationToken":"3:0"}]);f.budget=3
+        r=h.run(f,"pilot",now,7)
+        self.assertEqual(r["observed_partial_window"]["episodes"],1)
+        self.assertEqual(r["observed_complete_window"]["episodes"],0)
+        self.assertEqual(r["feature_rows"],0)
+        self.assertEqual(r["allocation"]["unspent_calls"],0)
+
 if __name__=="__main__":unittest.main()
