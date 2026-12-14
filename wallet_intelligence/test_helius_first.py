@@ -1,0 +1,83 @@
+import copy
+import time
+import unittest
+from unittest.mock import Mock
+from wallet_intelligence import helius_first as h
+from ml_scanner import canonical_pool as cp
+from ml_scanner import free_sources as fs
+
+def addr(i):return cp.encode(bytes([i])*32)
+W,M,B,Q,PB,PQ=[addr(i) for i in range(2,8)]
+POOL=cp.pool(M)
+def tx(i,side,pre,post,q,ts,fee=5000):
+    sig=cp.encode(bytes([i])*64)
+    ac=[W,B,Q,PB,PQ,POOL]
+    disc=next(d for d,s in h.DISCS.items() if s==side)
+    keys=[dict(pubkey=k,signer=k==W) for k in ac]
+    ix=dict(programId=cp.SWAP,data=cp.encode(disc+b"\0"*16),accounts=[POOL,W,addr(8),M,cp.SOL,B,Q,PB,PQ,addr(9),addr(10),h.SPL])
+    def bal(n):return dict(accountIndex=1,owner=W,mint=M,uiTokenAmount={"amount":str(n)})
+    inner=dict(programId=h.SPL,parsed=dict(type="transfer",info=dict(source=Q if side=="buy" else PQ,destination=PQ if side=="buy" else Q,amount=str(q))))
+    return dict(slot=i,blockTime=ts,transaction=dict(signatures=[sig],message=dict(accountKeys=keys,instructions=[ix])),
+                meta=dict(err=None,fee=fee,preTokenBalances=[bal(pre)],postTokenBalances=[bal(post)],innerInstructions=[dict(index=0,instructions=[inner])]))
+class Fake:
+    def __init__(self,pages):self.pages=iter(pages);self.requests=[];self.calls=0;self.budget=65;self.deadline=time.monotonic()+100;self.blocked=None
+    def request(self,*a):self.calls+=1;self.requests.append(a);return next(self.pages)
+    def report(self):return {"calls":self.calls}
+
+class Tests(unittest.TestCase):
+    def test_direct_swap(self):
+        r=h.swap(tx(1,"buy",0,10,1_000_000_000,10),W)
+        self.assertEqual((r["side"],r["quote_lamports"],r["post"]),("buy",1_000_000_000,10))
+    def test_fee_and_flat_to_flat(self):
+        a=tx(1,"buy",0,10,1_000_000_000,10);b=tx(2,"sell",10,0,1_500_000_000,20)
+        rs,c=h.reconstruct([a,b],W)
+        self.assertEqual(len(rs),1);self.assertAlmostEqual(rs[0]["net_network_return"],.49999)
+        self.assertEqual(rs[0]["net_lamports"],499990000)
+    def test_partial_sell(self):
+        a=tx(1,"buy",0,10,1000,10);b=tx(2,"sell",10,4,600,20)
+        self.assertEqual(h.reconstruct([a,b],W)[1]["OPEN_AT_BOUNDARY"],1)
+        self.assertEqual(h.reconstruct([a,b],W)[0],[])
+    def test_preexisting_inventory(self):
+        a=tx(1,"buy",5,10,1000,10);b=tx(2,"sell",10,0,1500,20)
+        rs,c=h.reconstruct([a,b],W);self.assertEqual(rs,[]);self.assertGreater(c["OPENING_INVENTORY_UNKNOWN"],0)
+    def test_transfer_invalidates(self):
+        a=tx(1,"buy",0,10,1000,10);b=tx(2,"buy",10,12,100,15)
+        b["transaction"]["message"]["instructions"]=[]
+        c=tx(3,"sell",12,0,1500,20)
+        rs,counts=h.reconstruct([a,b,c],W)
+        self.assertEqual(rs,[]);self.assertEqual(counts["INVALIDATED_UNKNOWN"],1)
+    def test_wrong_pool(self):
+        a=tx(1,"buy",0,10,1000,10);a["transaction"]["message"]["instructions"][0]["accounts"][0]=addr(11)
+        self.assertIsNone(h.safe_swap(a,W))
+    def test_wrong_side_and_multiple(self):
+        a=tx(1,"buy",10,0,1000,10);self.assertIsNone(h.safe_swap(a,W))
+        b=tx(2,"buy",0,10,1000,10);b["transaction"]["message"]["instructions"]*=2
+        self.assertIsNone(h.safe_swap(b,W))
+    def test_history_pagination(self):
+        a=tx(1,"buy",0,10,1000,10);b=tx(2,"sell",10,0,1500,20)
+        f=Fake([{"data":[a],"paginationToken":"1:0"},{"data":[b],"paginationToken":None}])
+        rows,status=h.history(f,W,0,30,limit=2)
+        self.assertEqual((len(rows),status),(2,"WINDOW_RETURNED"))
+        self.assertEqual(f.requests[1][1][1]["paginationToken"],"1:0")
+        self.assertEqual(f.requests[0][1][1]["filters"]["tokenAccounts"],"balanceChanged")
+    def test_cap_and_duplicate(self):
+        a=tx(1,"buy",0,10,1000,10)
+        self.assertEqual(h.history(Fake([{"data":[a]}]),W,0,30,limit=1)[1],"FULL_PAGE_NO_CURSOR")
+        self.assertEqual(h.history(Fake([{"data":[a],"paginationToken":"1:0"},{"data":[a]}]),W,0,30)[1],"IDENTITY_OR_ORDER_UNKNOWN")
+    def test_probe_helius_only(self):
+        now=10*h.DAY
+        t=tx(1,"buy",0,10,1000,now-120-7*h.DAY-60)
+        f=Fake([123,{"data":[t],"paginationToken":"1:0"}])
+        r=h.run(f,"probe",now,7)
+        self.assertEqual(r["probe"],"PASS_HISTORY_SHAPE_ONLY")
+        self.assertEqual(r["madeonsol"],"OFF")
+        self.assertEqual(f.calls,2)
+    def test_failed_tx_not_loss(self):
+        a=tx(1,"buy",0,10,1000,10);a["meta"]["err"]={"bad":1}
+        self.assertEqual(h.reconstruct([a],W),([],{"FAILED_TX_EXCLUDED":1,"OPEN_AT_BOUNDARY":0}))
+    def test_no_future_discovery(self):
+        a=tx(1,"buy",0,10,1000,10);f=Fake([{"data":[a]}])
+        w,audit=h.discovery(f,0,30)
+        self.assertEqual(w,[W]);self.assertEqual(f.requests[0][1][1]["filters"]["blockTime"],{"gte":0,"lt":30})
+
+if __name__=="__main__":unittest.main()

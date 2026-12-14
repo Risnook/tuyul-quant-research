@@ -58,8 +58,14 @@ class Client:
             url=MADE_HOST+method+("?" + urlencode(params) if params else "")
             req=Request(url,headers={"Authorization":"Bearer "+self.key,"Accept":"application/json"})
         else:
-            if method not in ("getSlot","getSignaturesForAddress","getTransaction","getAccountInfo"):
+            if method not in ("getSlot","getSignaturesForAddress","getTransaction","getAccountInfo","getTransactionsForAddress"):
                 raise Blocked("ENDPOINT_NOT_ALLOWED")
+            if method=="getTransactionsForAddress":
+                if not isinstance(params,list) or len(params)!=2 or not address(params[0]) or not isinstance(params[1],dict):
+                    raise Blocked("HISTORY_QUERY_INVALID")
+                opts=params[1]
+                if type(opts.get("limit")) is not int or not 1<=opts["limit"]<=100 or opts.get("transactionDetails")!="full":
+                    raise Blocked("HISTORY_QUERY_BUDGET")
             url=HELIUS_HOST+"?"+urlencode({"api-key":self.key})
             body=json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":params or []}).encode()
             req=Request(url,data=body,headers={"Content-Type":"application/json"})

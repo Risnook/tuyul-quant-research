@@ -1,13 +1,22 @@
-name: TUYUL Wallet Intelligence ML V1.2
+name: TUYUL Wallet Intelligence ML V1.3 Helius-first
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Probe Helius and MadeOnSol, or collect bounded KOL research
+        description: Probe Helius historical RPC, or research historical PumpSwap wallets
         type: choice
         options: [probe, pilot]
         default: probe
         required: true
+      days:
+        description: Historical observation window (not a token age or holding gate)
+        type: choice
+        options: ['1','7','30']
+        default: '7'
+      pool:
+        description: Optional exact PumpSwap pool address; blank samples PumpSwap program
+        type: string
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -28,12 +37,13 @@ jobs:
         run: |
           python -m unittest discover -s wallet_intelligence -p 'test_*.py' -v
           python -m unittest ml_scanner.test_free_sources -v
-      - name: Read-only free provider research
+      - name: Read-only Helius research
         env:
           HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
-          MADEONSOL_API_KEY: ${{ secrets.MADEONSOL_API_KEY }}
           RUN_MODE: ${{ inputs.mode }}
-        run: python -m wallet_intelligence.free_pilot --mode "$RUN_MODE"
+          HISTORY_DAYS: ${{ inputs.days }}
+          POOL: ${{ inputs.pool }}
+        run: python -m wallet_intelligence.helius_first --mode "$RUN_MODE" --days "$HISTORY_DAYS" --pool "$POOL"
       - name: Upload research report
         if: always()
         uses: actions/upload-artifact@v4

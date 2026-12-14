@@ -1,0 +1,292 @@
+"""V1.3 Helius-first. Historical, read-only, conservative PumpSwap episode research."""
+import argparse
+import json
+import re
+import statistics
+import time
+from collections import Counter
+from pathlib import Path
+from ml_scanner import free_sources as fs
+from ml_scanner import canonical_pool as cp
+from wallet_intelligence.engine import fit, wallet_features
+
+DAY=86400
+PAGE=100
+MAX_WALLETS=10
+MAX_PAGES=6
+RPC_BUDGET=65
+SPL="TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN22="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+ATA="ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+COMPUTE="ComputeBudget111111111111111111111111111111"
+SYSTEM="11111111111111111111111111111111"
+DISCS={bytes([102,6,61,18,1,218,235,234]):"buy",
+       bytes([198,46,21,82,180,217,232,112]):"buy",
+       bytes([51,230,133,164,1,127,131,173]):"sell"}
+class Bad(ValueError):pass
+
+def uint(v):
+    if type(v) is int and v>=0:return v
+    if isinstance(v,str) and re.fullmatch(r"[0-9]{1,24}",v):return int(v)
+    raise Bad("INVALID_INTEGER")
+
+def decode58(value):
+    if not isinstance(value,str) or len(value)>2048:raise Bad("BAD_DATA")
+    n=0
+    for c in value:n=n*58+fs.BASE58.index(c)
+    return b"\0"*(len(value)-len(value.lstrip("1")))+n.to_bytes((n.bit_length()+7)//8,"big")
+
+def tx_identity(tx):
+    sig=tx["transaction"]["signatures"][0]
+    slot=tx["slot"];ts=tx["blockTime"]
+    if not fs.signature(sig) or type(slot) is not int or type(ts) is not int:raise Bad("IDENTITY_UNKNOWN")
+    return sig,slot,ts
+
+def history(client,addr,start,end,pages=MAX_PAGES,limit=PAGE,include_tokens=True,descending=False):
+    """Bounded cursor history. A partial result never certifies a whole window."""
+    result=[];seen=set();cursors=set();cursor=None;last_slot=None
+    if not fs.address(addr) or start>=end or not 1<=limit<=PAGE:raise Bad("INVALID_QUERY")
+    for _ in range(pages):
+        opts={"transactionDetails":"full","encoding":"jsonParsed","maxSupportedTransactionVersion":0,
+              "sortOrder":"desc" if descending else "asc","commitment":"finalized","limit":limit,
+              "filters":{"blockTime":{"gte":start,"lt":end},"status":"any",
+                         "tokenAccounts":"balanceChanged" if include_tokens else "none"}}
+        if cursor:opts["paginationToken"]=cursor
+        try: data=client.request("getTransactionsForAddress",[addr,opts])
+        except fs.Blocked as e:return result,"PARTIAL_"+str(e)
+        if not isinstance(data,dict) or not isinstance(data.get("data"),list) or len(data["data"])>limit:
+            return result,"SCHEMA_UNKNOWN"
+        page=data["data"]
+        try:
+            for tx in page:
+                sig,slot,ts=tx_identity(tx)
+                if sig in seen or not start<=ts<end or (last_slot is not None and (slot>last_slot if descending else slot<last_slot)):
+                    return result,"IDENTITY_OR_ORDER_UNKNOWN"
+                if not isinstance(tx.get("meta"),dict):return result,"META_UNKNOWN"
+                seen.add(sig);last_slot=slot;result.append(tx)
+        except (KeyError,TypeError,IndexError,ValueError,AttributeError):return result,"SCHEMA_UNKNOWN"
+        cursor=data.get("paginationToken")
+        if cursor is None:
+            # Full last page with absent cursor is ambiguous; reject rather than assume exhaustive.
+            return result,"WINDOW_RETURNED" if len(page)<limit else "FULL_PAGE_NO_CURSOR"
+        if not isinstance(cursor,str) or not re.fullmatch(r"\d+:\d+",cursor) or cursor in cursors:
+            return result,"CURSOR_STALLED_OR_UNKNOWN"
+        cursors.add(cursor)
+        if not page:return result,"EMPTY_PAGE_WITH_CURSOR"
+    return result,"PAGE_LIMIT_PARTIAL"
+
+def message(tx):
+    msg=tx["transaction"]["message"]
+    keys=msg["accountKeys"]
+    if not isinstance(keys,list) or any(not isinstance(k,dict) or not fs.address(k.get("pubkey")) for k in keys):
+        raise Bad("KEYS_UNKNOWN")
+    if len({k["pubkey"] for k in keys})!=len(keys):raise Bad("DUP_KEYS")
+    return msg,keys
+
+def token_balances(tx,wallet):
+    """Raw amount plus owner/account/mint metadata; missing owner is ambiguous."""
+    _,keys=message(tx)
+    result=[]
+    for side in ("preTokenBalances","postTokenBalances"):
+        rows=tx["meta"][side]
+        if not isinstance(rows,list):raise Bad("TOKEN_BALANCES_UNKNOWN")
+        values={}
+        for row in rows:
+            idx=uint(row["accountIndex"])
+            if idx>=len(keys):raise Bad("ACCOUNT_INDEX")
+            if not fs.address(row.get("owner")) or not fs.address(row.get("mint")):raise Bad("OWNER_UNKNOWN")
+            if row["owner"]!=wallet:continue
+            account=keys[idx]["pubkey"]
+            if account in values:raise Bad("DUP_BALANCE")
+            values[account]=(row["mint"],uint(row["uiTokenAmount"]["amount"]))
+        result.append(values)
+    for a in result[0].keys() & result[1].keys():
+        if result[0][a][0]!=result[1][a][0]:raise Bad("MINT_CHANGED")
+    return result
+
+def changes(pre,post):
+    return {a for a in pre.keys()|post.keys() if pre.get(a)!=post.get(a)}
+
+def swap(tx,wallet):
+    """Only one direct canonical PumpSwap instruction; exact account token amounts and inner WSOL transfers.
+    Gross quote flow includes in-swap fees; network fee separately measured. No rent/tip adjustment.
+    """
+    meta=tx["meta"]
+    if "err" not in meta or meta["err"] is not None:return None
+    msg,keys=message(tx)
+    if not keys or keys[0]["pubkey"]!=wallet or keys[0].get("signer") is not True:return None
+    instructions=msg["instructions"]
+    if not isinstance(instructions,list):raise Bad("INSTRUCTIONS_UNKNOWN")
+    hits=[(i,x) for i,x in enumerate(instructions) if x.get("programId")==cp.SWAP]
+    if len(hits)!=1:return None
+    idx,ix=hits[0]
+    side=DISCS.get(decode58(ix["data"])[:8])
+    if side is None:return None
+    a=ix["accounts"]
+    if len(a)<12 or any(not fs.address(x) for x in a[:9]):return None
+    pool,user,_,mint,quote,base_account,quote_account,pool_base,pool_quote=a[:9]
+    if user!=wallet or mint==cp.SOL or quote!=cp.SOL or pool!=cp.pool(mint) or len({base_account,quote_account,pool_base,pool_quote})!=4:return None
+    # No router/multiple swaps or arbitrary extra program calls.
+    if any(x.get("programId") not in (cp.SWAP,COMPUTE,ATA,SYSTEM,SPL,TOKEN22) for x in instructions):return None
+    pre,post=token_balances(tx,wallet)
+    if base_account not in pre and base_account not in post:return None
+    b0=pre.get(base_account,(mint,0));b1=post.get(base_account,(mint,0))
+    if b0[0]!=mint or b1[0]!=mint:return None
+    delta=b1[1]-b0[1]
+    if (side=="buy" and delta<=0) or (side=="sell" and delta>=0):return None
+    if changes(pre,post)-{base_account,quote_account}:return None
+    # If another touched account for same mint exists, ownership scope is ambiguous.
+    if any(k!=base_account and v[0]==mint for d in (pre,post) for k,v in d.items()):return None
+    groups=meta["innerInstructions"]
+    if not isinstance(groups,list):return None
+    inner=[g["instructions"] for g in groups if g["index"]==idx]
+    if len(inner)!=1:return None
+    # WSOL quote account comes from the official IDL. Sum signed SPL transfers only within swap CPI.
+    q=0;pool_transfer=False
+    for j in inner[0]:
+        parsed=j.get("parsed")
+        if j.get("programId")!=SPL or not isinstance(parsed,dict):continue
+        if parsed.get("type") not in ("transfer","transferChecked"):continue
+        info=parsed["info"];src,dst=info["source"],info["destination"]
+        if quote_account not in (src,dst):continue
+        if src==dst or ("mint" in info and info["mint"]!=cp.SOL):return None
+        amount=uint(info["amount"] if "amount" in info else info["tokenAmount"]["amount"])
+        q+=amount if dst==quote_account else -amount
+        if {src,dst}=={quote_account,pool_quote}:pool_transfer=True
+    if not pool_transfer or (side=="buy" and q>=0) or (side=="sell" and q<=0):return None
+    # Reject external token transfer into/out of the base or quote account in other instructions.
+    other=list(x for i,x in enumerate(instructions) if i!=idx)
+    for g in groups:
+        if g["index"]!=idx:other.extend(g["instructions"])
+    for x in other:
+        parsed=x.get("parsed")
+        if x.get("programId") in (SPL,TOKEN22) and isinstance(parsed,dict) and parsed.get("type") in ("transfer","transferChecked","mintTo","mintToChecked","burn","burnChecked"):
+            info=parsed.get("info",{})
+            if any(info.get(k) in (base_account,quote_account) for k in ("source","destination","account")):return None
+    sig,slot,ts=tx_identity(tx)
+    return dict(sig=sig,slot=slot,ts=ts*1000,mint=mint,pool=pool,account=base_account,
+                pre=b0[1],post=b1[1],side=side,quote_lamports=abs(q),fee_lamports=uint(meta["fee"]))
+
+def safe_swap(tx,wallet):
+    try:return swap(tx,wallet)
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError):return None
+
+def discovery(client,start,end,pool=None):
+    # Sampling before the evaluation window; no future PnL used to choose wallets.
+    rows,status=history(client,pool or cp.SWAP,start,end,pages=2,include_tokens=False,descending=True)
+    wallets={};count=0
+    for tx in rows:
+        try:
+            _,keys=message(tx)
+            w=keys[0]["pubkey"]
+            t=safe_swap(tx,w)
+            if t and (pool is None or t["pool"]==pool):
+                count+=1
+                wallets.setdefault(w,None)
+        except (ValueError,TypeError,KeyError,IndexError,AttributeError):continue
+    return list(wallets)[:MAX_WALLETS],{"source":"PRE_WINDOW_PUMPSWAP_SAMPLE","rows":len(rows),"accepted_swaps":count,"unique_wallets_observed":len(wallets),"history_status":status}
+
+def reconstruct(rows,wallet):
+    """Conservative observed token-account flat-to-flat episodes, never full wallet PnL."""
+    active={};closed=[];counts=Counter()
+    def invalidate(accounts):
+        for a in list(accounts):
+            if a in active:
+                del active[a];counts["INVALIDATED_UNKNOWN"]+=1
+    for tx in rows:
+        try:
+            meta=tx["meta"]
+            if "err" not in meta:raise Bad("ERR_UNKNOWN")
+            if meta["err"] is not None:
+                counts["FAILED_TX_EXCLUDED"]+=1;continue
+            pre,post=token_balances(tx,wallet)
+            changed=changes(pre,post)
+            t=safe_swap(tx,wallet)
+            if not t:
+                invalidate(changed)
+                counts["NON_SWAP_OR_UNSUPPORTED"]+=1;continue
+            counts["SUPPORTED_SWAP"]+=1
+            a=t["account"]
+            invalidate(changed-{a})
+            p=active.get(a)
+            if p and (p["mint"]!=t["mint"] or p["pool"]!=t["pool"] or p["last"]!=t["pre"] or t["ts"]<p["entry"]):
+                invalidate([a]);p=None
+            if p is None:
+                if t["side"]!="buy" or t["pre"]!=0:
+                    counts["OPENING_INVENTORY_UNKNOWN"]+=1;continue
+                p=active[a]=dict(mint=t["mint"],pool=t["pool"],entry=t["ts"],last=0,buy=0,sell=0,fee=0,legs=0)
+            p["last"]=t["post"];p["fee"]+=t["fee_lamports"];p["legs"]+=1
+            p["buy" if t["side"]=="buy" else "sell"]+=t["quote_lamports"]
+            if t["post"]==0:
+                if p["buy"]>0 and p["sell"]>0 and t["ts"]>p["entry"]:
+                    closed.append(dict(entry=p["entry"],exit=t["ts"],mint=p["mint"],gross_return=(p["sell"]-p["buy"])/p["buy"],
+                        net_network_return=(p["sell"]-p["buy"]-p["fee"])/p["buy"],net_lamports=p["sell"]-p["buy"]-p["fee"],legs=p["legs"]))
+                else:counts["AMBIGUOUS_CLOSED_UNKNOWN"]+=1
+                del active[a]
+        except (ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError):
+            invalidate(list(active));counts["UNPARSED_TX"]+=1
+    counts["OPEN_AT_BOUNDARY"]=len(active)
+    return closed,dict(counts)
+
+def metrics(rs):
+    v=[r["net_network_return"] for r in rs]
+    lost=-sum(x for x in v if x<0)
+    return dict(episodes=len(v),win_rate=sum(x>0 for x in v)/len(v) if v else None,
+                expectancy=sum(v)/len(v) if v else None,pf=sum(x for x in v if x>0)/lost if lost else None,
+                observed_net_sol=sum(r["net_lamports"] for r in rs)/1e9 if rs else None,
+                median_holding_minutes=statistics.median((r["exit"]-r["entry"])/60000 for r in rs) if rs else None)
+
+def run(client,mode,now,days,pool=None):
+    end=now-120;start=end-days*DAY;seed_start=start-DAY
+    report=dict(version="1.3",status="NOT_VALIDATED",mode=mode,live=False,paper_signals=0,okx="OFF",madeonsol="OFF",
+                smart_proxy="SMART_PROXY_UNAVAILABLE",as_of_unix=now,history_start_unix=start,history_end_unix=end,
+                discovery_start_unix=seed_start,discovery_end_unix=start,providers={},wallets_selected=0,wallets_checked=0)
+    coverage=Counter();counts=Counter();full=[];partial=[];features=[]
+    try:
+        slot=client.request("getSlot",[{"commitment":"finalized"}])
+        if type(slot) is not int or slot<=0:raise fs.Blocked("SLOT_SCHEMA_UNKNOWN")
+        report["rpc_probe"]="PASS"
+        if mode=="probe":
+            rows,status=history(client,pool or cp.SWAP,seed_start,start,pages=1,limit=1,include_tokens=False,descending=True)
+            report["history_probe"]={"status":status,"rows":len(rows)}
+            if not rows or status not in ("WINDOW_RETURNED","PAGE_LIMIT_PARTIAL","FULL_PAGE_NO_CURSOR"):raise fs.Blocked("HISTORY_PROBE_INCOMPLETE")
+            report["probe"]="PASS_HISTORY_SHAPE_ONLY"
+        else:
+            wallets,audit=discovery(client,seed_start,start,pool)
+            report["discovery"]=audit;report["wallets_selected"]=len(wallets)
+            for w in wallets:
+                if client.blocked or client.calls>=client.budget or time.monotonic()+10>=client.deadline:break
+                rows,status=history(client,w,start,end)
+                coverage[status]+=1;report["wallets_checked"]+=1
+                batch,c=reconstruct(rows,w);counts.update(c)
+                # Entire bounded history returned is still provider evidence, not proof of all holdings.
+                if status=="WINDOW_RETURNED" and not c.get("UNPARSED_TX"):
+                    full.extend(batch)
+                    for r in batch:
+                        x=wallet_features(batch,r["entry"])
+                        if x[0]>0:features.append(dict(entry=r["entry"],exit=r["exit"],gross_return=r["net_network_return"],x=x))
+                else:partial.extend(batch)
+            if client.blocked:report["blocker"]=client.blocked
+            elif not wallets:report["blocker"]="NO_SUPPORTED_DISCOVERY_SAMPLE"
+    except fs.Blocked as e:report["blocker"]=str(e)
+    report.update(history_coverage=dict(coverage),event_counts=dict(counts),observed_complete_window=metrics(full),
+        observed_partial_window=metrics(partial),feature_rows=len(features),research=fit(features),
+        model_scope="PRIOR_WALLET_FEATURES_ONLY_NETWORK_FEE_ADJUSTED_NOT_EXECUTABLE",
+        providers={"helius":client.report()},max_estimated_credits=1+10*(RPC_BUDGET-1),
+        validation="NO_INDEPENDENT_HOLDOUT_NO_MTM_DD_NO_EXECUTION")
+    return report
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("--mode",choices=["probe","pilot"],default="probe")
+    p.add_argument("--days",type=int,choices=[1,7,30],default=7)
+    p.add_argument("--pool",default="")
+    args=p.parse_args()
+    if args.pool and not fs.address(args.pool):p.error("invalid pool")
+    report=run(fs.Client("helius",RPC_BUDGET,time.monotonic()+660),args.mode,int(time.time()),args.days,args.pool or None)
+    out=Path("wallet_intelligence_out");out.mkdir(exist_ok=True)
+    (out/"report.json").write_text(json.dumps(report,indent=2,allow_nan=False))
+    print(json.dumps(report,indent=2,allow_nan=False))
+    if "blocker" in report:raise SystemExit(2)
+
+if __name__=="__main__":main()
