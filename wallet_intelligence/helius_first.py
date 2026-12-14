@@ -11,7 +11,7 @@ from ml_scanner import canonical_pool as cp
 from wallet_intelligence.engine import fit, wallet_features
 
 DAY=86400
-PAGE=100
+PAGE=7
 MAX_WALLETS=10
 MAX_PAGES=6
 RPC_BUDGET=65
@@ -37,6 +37,8 @@ def decode58(value):
     return b"\0"*(len(value)-len(value.lstrip("1")))+n.to_bytes((n.bit_length()+7)//8,"big")
 
 def tx_identity(tx):
+    version=tx.get("version","legacy")
+    if version!="legacy" and (type(version) is not int or version not in (0,1)):raise Bad("VERSION_UNKNOWN")
     sig=tx["transaction"]["signatures"][0]
     slot=tx["slot"];ts=tx["blockTime"]
     if not fs.signature(sig) or type(slot) is not int or type(ts) is not int:raise Bad("IDENTITY_UNKNOWN")
@@ -47,7 +49,7 @@ def history(client,addr,start,end,pages=MAX_PAGES,limit=PAGE,include_tokens=True
     result=[];seen=set();cursors=set();cursor=None;last_slot=None
     if not fs.address(addr) or start>=end or not 1<=limit<=PAGE:raise Bad("INVALID_QUERY")
     for _ in range(pages):
-        opts={"transactionDetails":"full","encoding":"jsonParsed","maxSupportedTransactionVersion":0,
+        opts={"transactionDetails":"full","encoding":"jsonParsed","maxSupportedTransactionVersion":1,
               "sortOrder":"desc" if descending else "asc","commitment":"finalized","limit":limit,
               "filters":{"blockTime":{"gte":start,"lt":end},"status":"any",
                          "tokenAccounts":"balanceChanged" if include_tokens else "none"}}
@@ -238,7 +240,7 @@ def metrics(rs):
 
 def run(client,mode,now,days,pool=None):
     end=now-120;start=end-days*DAY;seed_start=start-DAY
-    report=dict(version="1.3",status="NOT_VALIDATED",mode=mode,live=False,paper_signals=0,okx="OFF",madeonsol="OFF",
+    report=dict(version="1.3.1",page_size=PAGE,status="NOT_VALIDATED",mode=mode,live=False,paper_signals=0,okx="OFF",madeonsol="OFF",
                 smart_proxy="SMART_PROXY_UNAVAILABLE",as_of_unix=now,history_start_unix=start,history_end_unix=end,
                 discovery_start_unix=seed_start,discovery_end_unix=start,providers={},wallets_selected=0,wallets_checked=0)
     coverage=Counter();counts=Counter();full=[];partial=[];features=[]
@@ -247,10 +249,25 @@ def run(client,mode,now,days,pool=None):
         if type(slot) is not int or slot<=0:raise fs.Blocked("SLOT_SCHEMA_UNKNOWN")
         report["rpc_probe"]="PASS"
         if mode=="probe":
-            rows,status=history(client,pool or cp.SWAP,seed_start,start,pages=1,limit=1,include_tokens=False,descending=True)
+            rows,status=history(client,pool or cp.SWAP,seed_start,start,pages=1,limit=PAGE,include_tokens=False,descending=True)
             report["history_probe"]={"status":status,"rows":len(rows)}
             if not rows or status not in ("WINDOW_RETURNED","PAGE_LIMIT_PARTIAL","FULL_PAGE_NO_CURSOR"):raise fs.Blocked("HISTORY_PROBE_INCOMPLETE")
             report["probe"]="PASS_HISTORY_SHAPE_ONLY"
+        elif mode=="probe_standard":
+            # Explicit manual diagnostic only: recent address signatures, not historical window coverage.
+            raw=client.request("getSignaturesForAddress",[pool or cp.SWAP,{"limit":PAGE,"commitment":"finalized"}])
+            if not isinstance(raw,list) or not 0<len(raw)<=PAGE:raise fs.Blocked("STANDARD_SIGNATURES_UNAVAILABLE")
+            checked=0
+            for r in raw:
+                if not isinstance(r,dict) or not fs.signature(r.get("signature")):raise fs.Blocked("STANDARD_SIGNATURE_SCHEMA_UNKNOWN")
+                tx=client.request("getTransaction",[r["signature"],{"encoding":"jsonParsed","maxSupportedTransactionVersion":1,"commitment":"finalized"}])
+                if not isinstance(tx,dict):continue
+                try:
+                    sig,_,_=tx_identity(tx)
+                    if sig==r["signature"] and isinstance(tx.get("meta"),dict):checked+=1
+                except (ValueError,TypeError,KeyError,IndexError,AttributeError):continue
+            report["standard_probe"]={"signatures":len(raw),"decoded_identity":checked,"scope":"RECENT_ADDRESS_ONLY_NOT_WALLET_HISTORY"}
+            if not checked:raise fs.Blocked("STANDARD_PROBE_INCOMPLETE")
         else:
             wallets,audit=discovery(client,seed_start,start,pool)
             report["discovery"]=audit;report["wallets_selected"]=len(wallets)
@@ -278,7 +295,7 @@ def run(client,mode,now,days,pool=None):
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("--mode",choices=["probe","pilot"],default="probe")
+    p.add_argument("--mode",choices=["probe","pilot","probe_standard"],default="probe")
     p.add_argument("--days",type=int,choices=[1,7,30],default=7)
     p.add_argument("--pool",default="")
     args=p.parse_args()

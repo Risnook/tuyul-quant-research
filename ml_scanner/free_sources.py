@@ -48,6 +48,7 @@ class Client:
         self.deadline=deadline
         self.calls=0
         self.last=-1e9
+        self.diagnostic=None
         self.blocked=None if self.key else "MISSING_CREDENTIALS"
         self.opener=build_opener(NoRedirect())
 
@@ -64,7 +65,7 @@ class Client:
                 if not isinstance(params,list) or len(params)!=2 or not address(params[0]) or not isinstance(params[1],dict):
                     raise Blocked("HISTORY_QUERY_INVALID")
                 opts=params[1]
-                if type(opts.get("limit")) is not int or not 1<=opts["limit"]<=100 or opts.get("transactionDetails")!="full":
+                if type(opts.get("limit")) is not int or not 1<=opts["limit"]<=7 or opts.get("transactionDetails")!="full":
                     raise Blocked("HISTORY_QUERY_BUDGET")
             url=HELIUS_HOST+"?"+urlencode({"api-key":self.key})
             body=json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":params or []}).encode()
@@ -79,23 +80,39 @@ class Client:
         try:
             with self.opener.open(req,timeout=10) as resp:
                 raw=resp.read(8_000_001)
-            if len(raw)>8_000_000: raise ValueError("response")
-            data=json.loads(raw)
-            if not isinstance(data,dict) or data.get("error") or data.get("success") is False:
+            if len(raw)>8_000_000:
+                self.diagnostic={"kind":"RESPONSE_TOO_LARGE"}
+                raise ValueError("response")
+            try:data=json.loads(raw)
+            except (ValueError,RecursionError):
+                self.diagnostic={"kind":"INVALID_JSON"}
+                raise
+            if isinstance(data,dict) and data.get("error"):
+                error=data["error"]
+                code=error.get("code") if isinstance(error,dict) else None
+                self.diagnostic={"kind":"RPC_ERROR" if self.kind=="helius" else "API_ERROR","code":code if type(code) is int and abs(code)<=99999999 else None}
+                raise ValueError("api")
+            if not isinstance(data,dict) or data.get("success") is False:
+                self.diagnostic={"kind":"RESPONSE_SCHEMA"}
                 raise ValueError("api")
             if self.kind=="helius":
-                if "result" not in data or data.get("id")!=1: raise ValueError("rpc")
+                if "result" not in data or data.get("id")!=1:
+                    self.diagnostic={"kind":"RPC_SCHEMA"}
+                    raise ValueError("rpc")
                 return data["result"]
             return data
         except HTTPError as e:
             self.blocked="HTTP_"+str(e.code)
+            self.diagnostic={"kind":"HTTP_ERROR","status":e.code}
             e.close()
-        except (URLError, OSError, TimeoutError, ValueError, RecursionError):
+        except (URLError, OSError, TimeoutError, ValueError, RecursionError) as e:
             self.blocked="API_OR_NETWORK_ERROR"
+            if self.diagnostic is None:
+                self.diagnostic={"kind":"TIMEOUT" if isinstance(e,TimeoutError) else "NETWORK_OR_IO" if isinstance(e,(URLError,OSError)) else "RESPONSE_INVALID"}
         raise Blocked(self.blocked)
 
     def report(self):
-        return {"calls":self.calls,"budget":self.budget,"blocked":self.blocked}
+        return {"calls":self.calls,"budget":self.budget,"blocked":self.blocked,"diagnostic":self.diagnostic}
 
 def rows(data,key):
     r=data.get(key) if isinstance(data,dict) else None

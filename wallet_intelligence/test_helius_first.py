@@ -1,7 +1,8 @@
 import copy
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, MagicMock
+import json
 from wallet_intelligence import helius_first as h
 from ml_scanner import canonical_pool as cp
 from ml_scanner import free_sources as fs
@@ -79,5 +80,35 @@ class Tests(unittest.TestCase):
         a=tx(1,"buy",0,10,1000,10);f=Fake([{"data":[a]}])
         w,audit=h.discovery(f,0,30)
         self.assertEqual(w,[W]);self.assertEqual(f.requests[0][1][1]["filters"]["blockTime"],{"gte":0,"lt":30})
+
+    def test_batch_seven_and_version(self):
+        f=Fake([{"data":[]}])
+        h.history(f,W,0,30)
+        self.assertEqual(f.requests[0][1][1]["limit"],7)
+        self.assertEqual(f.requests[0][1][1]["maxSupportedTransactionVersion"],1)
+        with self.assertRaises(h.Bad):h.history(f,W,0,30,limit=8)
+        a=tx(1,"buy",0,10,1000,10);a["version"]=1
+        self.assertIsNotNone(h.safe_swap(a,W))
+        a["version"]=2
+        self.assertIsNone(h.safe_swap(a,W))
+    def test_safe_rpc_error_diagnostic(self):
+        c=fs.Client("helius",2,time.monotonic()+30,"secret");c.opener=MagicMock()
+        c.opener.open.return_value.__enter__.return_value.read.return_value=json.dumps({"error":{"code":-32015,"message":"secret"}}).encode()
+        with self.assertRaises(fs.Blocked):c.request("getSlot")
+        self.assertEqual(c.report()["diagnostic"],{"kind":"RPC_ERROR","code":-32015})
+        self.assertNotIn("secret",str(c.report()))
+        with self.assertRaises(fs.Blocked):c.request("getSlot")
+        self.assertEqual(c.calls,1)
+    def test_history_client_cap(self):
+        c=fs.Client("helius",2,time.monotonic()+30,"secret")
+        with self.assertRaisesRegex(fs.Blocked,"HISTORY_QUERY_BUDGET"):c.request("getTransactionsForAddress",[W,{"limit":8,"transactionDetails":"full"}])
+        self.assertEqual(c.calls,0)
+    def test_standard_probe_only(self):
+        a=tx(1,"buy",0,10,1000,10)
+        f=Fake([123,[{"signature":a["transaction"]["signatures"][0]}],a])
+        r=h.run(f,"probe_standard",10*h.DAY,7)
+        self.assertEqual(r["standard_probe"]["decoded_identity"],1)
+        self.assertEqual(r["feature_rows"],0)
+        self.assertEqual(f.requests[1][1][1]["limit"],7)
 
 if __name__=="__main__":unittest.main()
