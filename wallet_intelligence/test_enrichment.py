@@ -76,12 +76,21 @@ class Tests(unittest.TestCase):
         f=Fake([{"data":[]} for _ in range(65)])
         f.budget=100
         # No unresolved positions. Initial market sample then forward wallet windows.
-        out=l.allocate(s,f,NOW-120)
+        # More than 65 eligible historical windows, so the budget cap binds.
+        out=l.allocate(s,f,NOW+3*h.DAY-120)
         self.assertEqual(f.calls,65)
         self.assertGreater(out["enrichment"],0)
         self.assertEqual(out["market"]+out["account"]+out["enrichment"],65)
         self.assertEqual(out["unused"],0)
         self.assertTrue(all(x[1][1]["limit"]==7 for x in f.requests))
+    def test_stops_when_eligible_windows_exhausted(self):
+        s,t=setup()
+        f=Fake([{"data":[]} for _ in range(65)])
+        out=l.allocate(s,f,NOW-120)
+        self.assertLess(f.calls,65)
+        self.assertGreater(f.calls,0)
+        self.assertEqual(out["unused"],65-f.calls)
+        self.assertEqual(out["market"]+out["account"]+out["enrichment"],f.calls)
     def test_round_robin_wallets_independent_of_results(self):
         s,t=setup()
         a=dict(t,wallet=addr(12),sig="other")
