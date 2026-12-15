@@ -74,7 +74,8 @@ class Tests(unittest.TestCase):
     def test_censored_not_training(self):
         s=l.new_state(10*h.DAY,1,None);s["positions"]=[l.position(l.seed(buy()),0)]
         r=l.summarize(s,Fake([]),10*h.DAY)
-        self.assertEqual(r["research"]["status"],"CENSORED_OR_UNKNOWN_COHORTS")
+        self.assertEqual(r["research"]["status"],"EXPLORATORY_GATE_WAIT")
+        self.assertIn("INSUFFICIENT_ROWS",r["research"]["reasons"])
         self.assertEqual(r["observed_closed"]["episodes"],0)
     def test_global_cap(self):
         s=l.new_state(10*h.DAY,1,None);start=s["next_start"]

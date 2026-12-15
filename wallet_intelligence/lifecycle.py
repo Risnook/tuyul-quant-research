@@ -1,4 +1,4 @@
-"""V1.5: fixed historical entry cohorts and resumable token-account lifecycle research.
+"""V1.6: censoring-aware exploratory ML on V1.5-compatible lifecycle checkpoints.
 No orders, no wallet ranking by subsequent outcomes, no smart proxy substitution.
 """
 import argparse
@@ -15,7 +15,7 @@ from pathlib import Path
 from ml_scanner import free_sources as fs
 from ml_scanner import canonical_pool as cp
 from wallet_intelligence import helius_first as h
-from wallet_intelligence.engine import fit, wallet_features
+from wallet_intelligence.censoring import analyze
 
 SCHEMA=1
 DISCOVERY_PAGES=12
@@ -219,21 +219,8 @@ def work_positions(state,client,cutoff):
 def summarize(state,client,now):
     ps=state["positions"];counts=Counter(p["status"] for p in ps)
     closed=[p for p in ps if p["status"]=="CLOSED"]
-    # No winner-only discovery, outcomes remain in denominator; prior completed
-    # observations strictly before entry, using only same-wallet cohort evidence.
-    by_wallet={}
-    for p in closed:by_wallet.setdefault(p["seed"]["wallet"],[]).append(p["result"])
-    features=[]
-    for batch in by_wallet.values():
-        for r in batch:
-            x=wallet_features(batch,r["entry"])
-            if x[0]>0:features.append(dict(entry=r["entry"],exit=r["exit"],gross_return=r["net_network_return"],x=x))
-    # Training is deliberately gated while follow-up is censored or unknown.
-    # A model on closed-only outcomes could learn easy-to-close positions instead of edge.
-    if counts["OPEN"] or counts["PENDING"] or counts["UNKNOWN"]:
-        research={"status":"CENSORED_OR_UNKNOWN_COHORTS","rows":len(features),"trained":False}
-    else:research=fit(features)
-    return dict(version="1.5",status="NOT_VALIDATED",live=False,paper_signals=0,smart_proxy="SMART_PROXY_UNAVAILABLE",
+    features,audit,research=analyze(state,now)
+    return dict(version="1.6",status="NOT_VALIDATED",live=False,paper_signals=0,smart_proxy="SMART_PROXY_UNAVAILABLE",
         okx="OFF",madeonsol="OFF",page_size=h.PAGE,budget=h.RPC_BUDGET,as_of_unix=now,
         checkpoint_runs=state["runs"],cohorts=len(state["cohorts"]),cohort_audit=state["cohorts"],
         discovery_pending=state["discovery"] is not None,
@@ -241,7 +228,7 @@ def summarize(state,client,now):
         selected_positions=len(ps),unique_wallets=len({p["seed"]["wallet"] for p in ps}),
         outcomes=dict(counts),reasons=dict(Counter(p["reason"] for p in ps)),
         account_history_pages=sum(p["pages"] for p in ps),observed_closed=h.metrics([p["result"] for p in closed]),
-        feature_rows=len(features),research=research,providers={"helius":client.report()},
+        feature_rows=len(features),research=research,censoring_audit=audit,providers={"helius":client.report()},
         model_scope="SAMPLED_ACCOUNT_LIFECYCLES_PRIOR_CLOSED_WALLET_FEATURES_ONLY",
         validation="NO_INDEPENDENT_HOLDOUT_NO_EXECUTABLE_FILLS_NO_MTM_DD",
         selection_limits="FIXED_HOUR_ASCENDING_FIRST_10_SUPPORTED_ZERO_BALANCE_BUYS; NOT_WHOLE_MARKET",
@@ -283,7 +270,7 @@ def main():
         report["resumed"]=bool(args.restore)
     except (h.Bad,OSError,KeyError,TypeError,ValueError):
         # Do not emit exception text that might contain raw checkpoint data or secrets.
-        report=dict(version="1.5",status="NOT_VALIDATED",live=False,checkpoint="NOT_SAVED",blocker="CHECKPOINT_OR_STATE_ERROR")
+        report=dict(version="1.6",status="NOT_VALIDATED",live=False,checkpoint="NOT_SAVED",blocker="CHECKPOINT_OR_STATE_ERROR")
     out=Path("wallet_intelligence_out");out.mkdir(exist_ok=True)
     (out/"report.json").write_text(json.dumps(report,indent=2,allow_nan=False))
     print(json.dumps(report,indent=2,allow_nan=False))

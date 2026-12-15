@@ -1,4 +1,4 @@
-name: TUYUL Wallet Intelligence ML V1.5 Trade Lifecycle
+name: TUYUL Wallet Intelligence ML V1.6 Censoring-Aware ML
 on:
   workflow_dispatch:
     inputs:

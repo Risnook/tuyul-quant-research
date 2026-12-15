@@ -217,12 +217,13 @@ def wallet_features(batch, entry):
     return [math.log1p(n), sum(r['gross_return'] > .05 for r in prior) / n if n else 0., statistics.median(r['gross_return'] for r in prior) if n else 0., math.log1p(statistics.median((r['exit'] - r['entry']) / MINUTE for r in prior)) if n else 0.]
 
 
-def fit(rows):
+def fit(rows, *, cut=None):
     """Exploratory chronological train/holdout, purge overlapping exits; no tuning."""
     rows = sorted(rows, key=lambda r: r['entry'])
     if len(rows) < 60:
         return {'status': 'INSUFFICIENT_ROWS', 'rows': len(rows)}
-    cut = rows[int(len(rows) * .7)]['entry']
+    if cut is None:
+        cut = rows[int(len(rows) * .7)]['entry']
     train = [r for r in rows if r['exit'] < cut and r['entry'] < cut]
     hold = [r for r in rows if r['entry'] >= cut]
     if len(train) < 30 or len(hold) < 15 or len({r['gross_return'] > .05 for r in train}) < 2:
