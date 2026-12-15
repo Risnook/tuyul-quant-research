@@ -1,4 +1,4 @@
-name: TUYUL Wallet Intelligence ML V1.6 Censoring-Aware ML
+name: TUYUL Wallet Intelligence ML V1.7 Wallet History Enrichment
 on:
   workflow_dispatch:
     inputs:

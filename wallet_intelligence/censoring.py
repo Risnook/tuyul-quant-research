@@ -42,6 +42,14 @@ def analyze(state,now):
     sigs=[p["seed"]["sig"] for p in positions]
     if len(set(sigs))!=len(sigs):
         return [],{"integrity":"DUPLICATE_SEED_SIGNATURES"},{"status":"DATA_INTEGRITY_BLOCK","trained":False}
+    # Follow-up targets must have an earlier independently discovered MARKET anchor.
+    by_sig={p["seed"]["sig"]:p for p in positions}
+    for p in positions:
+        if p.get("source")!="WALLET_FOLLOWUP":continue
+        a=by_sig.get(p.get("enrollment_sig"))
+        if (not a or a.get("source","MARKET")!="MARKET" or a["seed"]["wallet"]!=p["seed"]["wallet"]
+                or a["seed"]["ts"]>=p["seed"]["ts"]):
+            return [],{"integrity":"INVALID_FOLLOWUP_ENROLLMENT"},{"status":"DATA_INTEGRITY_BLOCK","trained":False}
     # Use only validated, observed exits strictly before the feature entry.
     prior=defaultdict(list)
     for p in positions:
@@ -53,7 +61,7 @@ def analyze(state,now):
         if entry>cutoff:continue
         wallet=p["seed"]["wallet"];label=valid_label(p,cutoff)
         x=wallet_features(prior[wallet],entry)
-        row=dict(entry=entry,wallet=wallet,cohort=p["cohort"],status=p["status"],label=label,x=x)
+        row=dict(entry=entry,wallet=wallet,cohort=p["cohort"],status=p["status"],label=label,x=x,source=p.get("source","MARKET"))
         all_rows.append(row)
         # Feature eligibility determined without using this entry's future outcome.
         if x[0]>0:
@@ -74,7 +82,10 @@ def analyze(state,now):
         invalid_closed_labels=sum(r["status"]=="CLOSED" and r["label"] is None for r in all_rows),
         split_entry_ms=cut,train_as_of_split=tr,holdout_as_of_now=ho,
         overlapping_wallet_count=len({r["wallet"] for r in train}&{r["wallet"] for r in hold}),
-        cohorts=[{"ordinal":i+1,"discovery_coverage":c["coverage"],"sample_rows":c["rows"],
+        sources={source:{"all_entries":coverage([r for r in all_rows if r["source"]==source],cutoff),
+                         "feature_eligible":coverage([r for r in eligible if r["source"]==source],cutoff)}
+                 for source in ("MARKET","WALLET_FOLLOWUP")},
+        cohorts=[{"ordinal":i+1,"source":c.get("source","MARKET"),"discovery_coverage":c["coverage"],"sample_rows":c["rows"],
                   "eligible_seeds":c["eligible"],"selected":c["selected"],
                   "not_selected":c["not_selected"],"outcomes":coverage(by_cohort[i],cutoff)}
                  for i,c in enumerate(state["cohorts"])],

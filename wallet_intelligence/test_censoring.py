@@ -73,7 +73,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(l.MAGIC,b"TUYUL-WALLET-V15\x00")
         s=l.new_state(10*h.DAY,1,None)
         r=l.summarize(s,Fake([]),10*h.DAY)
-        self.assertEqual(r["version"],"1.6")
+        self.assertEqual(r["version"],"1.7")
         self.assertEqual(r["status"],"NOT_VALIDATED")
         self.assertFalse(r["live"])
 
