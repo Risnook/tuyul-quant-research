@@ -1,29 +1,36 @@
-name: TUYUL Wallet Intelligence ML V1.4 Adaptive Pagination
+name: TUYUL Wallet Intelligence ML V1.5 Trade Lifecycle
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Probe Helius historical RPC, or research historical PumpSwap wallets
+        description: Pilot lifecycle research; legacy V1.4 pilot and probes remain available
         type: choice
-        options: [probe, pilot, probe_standard]
+        options: [probe, pilot, pilot_v14, probe_standard]
         default: probe
         required: true
       days:
-        description: Historical observation window (not a token age or holding gate)
+        description: V1.5 initial historical offset; keep unchanged on resume (not holding period)
         type: choice
         options: ['1','7','30']
-        default: '7'
+        default: '1'
       pool:
         description: Optional exact PumpSwap pool address; blank samples PumpSwap program
         type: string
         required: false
+      checkpoint_action:
+        description: First V1.5 pilot = start; subsequent pilots = resume (never silently reset)
+        type: choice
+        options: [resume, start]
+        default: resume
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: tuyul-wallet-intelligence-manual
   cancel-in-progress: false
 jobs:
   research:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -37,13 +44,74 @@ jobs:
         run: |
           python -m unittest discover -s wallet_intelligence -p 'test_*.py' -v
           python -m unittest ml_scanner.test_free_sources -v
+      - name: Locate latest encrypted checkpoint
+        if: inputs.mode == 'pilot'
+        id: checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKPOINT_ACTION: ${{ inputs.checkpoint_action }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          records=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tuyul-wallet-checkpoint-v15&per_page=100" --paginate --jq '.artifacts[] | select(.workflow_run.head_branch == "main") | [.created_at, .id, .workflow_run.id, .expired] | @tsv')
+          latest=$(printf '%s\n' "$records" | sort | tail -n 1)
+          if [ "$CHECKPOINT_ACTION" = start ]; then
+            if [ -n "$latest" ]; then
+              echo "::error::A prior checkpoint exists; choose resume instead. No reset performed."
+              exit 2
+            fi
+            echo "restore=false" >> "$GITHUB_OUTPUT"
+          else
+            if [ -z "$latest" ]; then
+              echo "::error::No checkpoint found. Only choose start for the first cohort."
+              exit 2
+            fi
+            IFS=$'\t' read -r created artifact run expired <<< "$latest"
+            if [ "$expired" != false ] || ! [[ "$run" =~ ^[0-9]+$ ]]; then
+              echo "::error::Latest checkpoint expired or invalid; no automatic reset."
+              exit 2
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq 'select(.path == ".github/workflows/wallet-intelligence.yml" and .event == "workflow_dispatch" and .head_branch == "main") | .id' | grep -Fx "$run" >/dev/null
+            echo "restore=true" >> "$GITHUB_OUTPUT"
+            echo "run_id=$run" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore previous encrypted checkpoint
+        if: inputs.mode == 'pilot' && steps.checkpoint.outputs.restore == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: tuyul-wallet-checkpoint-v15
+          path: wallet_restore/
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.checkpoint.outputs.run_id }}
       - name: Read-only Helius research
         env:
           HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
           RUN_MODE: ${{ inputs.mode }}
           HISTORY_DAYS: ${{ inputs.days }}
           POOL: ${{ inputs.pool }}
-        run: python -m wallet_intelligence.helius_first --mode "$RUN_MODE" --days "$HISTORY_DAYS" --pool "$POOL"
+          RESTORE: ${{ steps.checkpoint.outputs.restore }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUN_MODE" = pilot ]; then
+            args=()
+            if [ "$RESTORE" = true ]; then
+              test -s wallet_restore/state.enc
+              args+=(--restore wallet_restore/state.enc)
+            fi
+            python -m wallet_intelligence.lifecycle --days "$HISTORY_DAYS" --pool "$POOL" "${args[@]}"
+          else
+            if [ "$RUN_MODE" = pilot_v14 ]; then RUN_MODE=pilot; fi
+            python -m wallet_intelligence.helius_first --mode "$RUN_MODE" --days "$HISTORY_DAYS" --pool "$POOL"
+          fi
+      - name: Persist encrypted lifecycle checkpoint
+        if: always() && inputs.mode == 'pilot'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuyul-wallet-checkpoint-v15
+          path: wallet_checkpoint/state.enc
+          retention-days: 90
+          if-no-files-found: warn
       - name: Upload research report
         if: always()
         uses: actions/upload-artifact@v4
