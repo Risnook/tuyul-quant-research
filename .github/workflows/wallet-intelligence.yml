@@ -1,4 +1,4 @@
-name: TUYUL Wallet Intelligence ML V1.7 Wallet History Enrichment
+name: TUYUL Wallet Intelligence ML V1.8 Reverse Smart Money Hunter
 on:
   workflow_dispatch:
     inputs:
@@ -83,6 +83,27 @@ jobs:
           path: wallet_restore/
           github-token: ${{ github.token }}
           run-id: ${{ steps.checkpoint.outputs.run_id }}
+      - name: Read collector feature report (optional cross-repo read-only access)
+        if: inputs.mode == 'pilot'
+        env:
+          GH_TOKEN: ${{ secrets.COLLECTOR_READ_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p collector_input
+          echo NOT_CONFIGURED > collector_input/status
+          if [ -z "$GH_TOKEN" ]; then exit 0; fi
+          repo=Risnook/tuyul-data-collector
+          echo COLLECTOR_ACCESS_OR_ARTIFACT_UNAVAILABLE > collector_input/status
+          run=$(gh api "repos/$repo/actions/workflows/collector-v2.yml/runs?branch=main&status=success&per_page=10" --jq '.workflow_runs[0].id // empty' 2>/dev/null) || exit 0
+          [[ "$run" =~ ^[0-9]+$ ]] || exit 0
+          size=$(gh api "repos/$repo/actions/runs/$run/artifacts" --jq '.artifacts[] | select(.name == "tuyul-v2-report" and .expired == false) | .size_in_bytes' 2>/dev/null) || exit 0
+          [[ "$size" =~ ^[0-9]+$ ]] || exit 0
+          if [ "$size" -gt 10485760 ]; then echo COLLECTOR_ARTIFACT_SIZE_CAP > collector_input/status; exit 0; fi
+          gh run download "$run" -R "$repo" -n tuyul-v2-report -D collector_input/report >/dev/null 2>&1 || exit 0
+          if [ -f collector_input/report/sol_coverage.csv ]; then
+            echo COLLECTOR_REPORT_AVAILABLE > collector_input/status
+          fi
       - name: Read-only Helius research
         env:
           HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
@@ -98,6 +119,12 @@ jobs:
             if [ "$RESTORE" = true ]; then
               test -s wallet_restore/state.enc
               args+=(--restore wallet_restore/state.enc)
+            fi
+            if [ -f collector_input/status ]; then
+              args+=(--collector-status "$(cat collector_input/status)")
+              if [ "$(cat collector_input/status)" = COLLECTOR_REPORT_AVAILABLE ]; then
+                args+=(--collector-csv collector_input/report/sol_coverage.csv)
+              fi
             fi
             python -m wallet_intelligence.lifecycle --days "$HISTORY_DAYS" --pool "$POOL" "${args[@]}"
           else

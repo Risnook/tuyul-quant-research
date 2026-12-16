@@ -47,9 +47,14 @@ def analyze(state,now):
     for p in positions:
         if p.get("source")!="WALLET_FOLLOWUP":continue
         a=by_sig.get(p.get("enrollment_sig"))
-        if (not a or a.get("source","MARKET")!="MARKET" or a["seed"]["wallet"]!=p["seed"]["wallet"]
+        if (not a or a.get("source","MARKET") not in ("MARKET","PULLBACK") or a["seed"]["wallet"]!=p["seed"]["wallet"]
                 or a["seed"]["ts"]>=p["seed"]["ts"]):
             return [],{"integrity":"INVALID_FOLLOWUP_ENROLLMENT"},{"status":"DATA_INTEGRITY_BLOCK","trained":False}
+    for p in positions:
+        if p.get("source")=="PULLBACK":
+            decision=p.get("decision_ms")
+            if type(decision) is not int or not decision<=p["seed"]["ts"]<decision+300000:
+                return [],{"integrity":"INVALID_PULLBACK_ENTRY_WINDOW"},{"status":"DATA_INTEGRITY_BLOCK","trained":False}
     # Use only validated, observed exits strictly before the feature entry.
     prior=defaultdict(list)
     for p in positions:
@@ -84,7 +89,7 @@ def analyze(state,now):
         overlapping_wallet_count=len({r["wallet"] for r in train}&{r["wallet"] for r in hold}),
         sources={source:{"all_entries":coverage([r for r in all_rows if r["source"]==source],cutoff),
                          "feature_eligible":coverage([r for r in eligible if r["source"]==source],cutoff)}
-                 for source in ("MARKET","WALLET_FOLLOWUP")},
+                 for source in ("MARKET","WALLET_FOLLOWUP","PULLBACK")},
         cohorts=[{"ordinal":i+1,"source":c.get("source","MARKET"),"discovery_coverage":c["coverage"],"sample_rows":c["rows"],
                   "eligible_seeds":c["eligible"],"selected":c["selected"],
                   "not_selected":c["not_selected"],"outcomes":coverage(by_cohort[i],cutoff)}

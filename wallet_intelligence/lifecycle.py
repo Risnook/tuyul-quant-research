@@ -16,6 +16,7 @@ from ml_scanner import free_sources as fs
 from ml_scanner import canonical_pool as cp
 from wallet_intelligence import helius_first as h
 from wallet_intelligence.censoring import analyze
+from wallet_intelligence import reverse as rev
 
 SCHEMA=1
 DISCOVERY_PAGES=12
@@ -222,7 +223,7 @@ def enrollments(state):
     """First MARKET seed per wallet; never examine PnL, closure or label availability."""
     anchors={}
     for p in state["positions"]:
-        if p.get("source","MARKET")!="MARKET":continue
+        if p.get("source","MARKET") not in ("MARKET","PULLBACK"):continue
         t=p["seed"];w=t["wallet"]
         # Existing market discovery traverses disjoint chronological hours.
         # Insertion order is stable across resume; no later wallet outcome can reorder it.
@@ -284,14 +285,58 @@ def enrich_step(state,client,cutoff):
     es["next"][w]=q.end;es["last_wallet"]=w;es["active"]=None
     return True
 
+def reverse_step(state,client,cutoff):
+    """Sample canonical pool buys strictly after a pre-entry price-only decision."""
+    rs=rev.reverse_state(state)
+    if not h.can_request(client):return False
+    pending=sum(p["status"] not in TERMINAL for p in state["positions"])
+    if pending+MAX_ENTRIES>MAX_PENDING or len(state["positions"])+MAX_ENTRIES>MAX_POSITIONS:return False
+    if rs["active"]:
+        candidate=rs["active"]["candidate"];q=resumeable(unpack(rs["active"]["query"]))
+        if q.addr!=candidate["pool"] or q.start!=candidate["start"] or q.end!=candidate["end"]:
+            raise h.Bad("REVERSE_CURSOR_MISMATCH")
+    else:
+        if not rs["queue"]:return False
+        candidate=rs["queue"][0]
+        if candidate["end"]>cutoff:return False
+        rs["queue"].pop(0)
+        q=h.HistoryCursor(candidate["pool"],candidate["start"],candidate["end"],include_tokens=False,descending=False)
+    before=client.calls
+    if q.pending and q.pages<DISCOVERY_PAGES:q.step(client)
+    rs["pages"]+=client.calls-before
+    if q.status.startswith("PARTIAL_") or (q.pending and q.pages<DISCOVERY_PAGES):
+        rs["active"]=dict(candidate=candidate,query=pack(q));return client.calls>before
+    chosen=[];eligible=0;dupes=0
+    if q.status in ("WINDOW_RETURNED","PAGE_LIMIT_PARTIAL","FULL_PAGE_NO_CURSOR"):
+        seen={p["seed"]["sig"] for p in state["positions"]}
+        for tx in q.rows:
+            t=seed(tx,candidate["pool"])
+            if not t or t["mint"]!=candidate["mint"] or not candidate["start"]*1000<=t["ts"]<candidate["end"]*1000:continue
+            eligible+=1
+            if t["sig"] in seen:dupes+=1;continue
+            seen.add(t["sig"]);chosen.append(t)
+    cid=len(state["cohorts"]);selected=chosen[:MAX_ENTRIES]
+    for t in selected:
+        pos=position(t,cid);pos.update(source="PULLBACK",decision_ms=candidate["start"]*1000,
+            discovery_rule=rev.POLICY)
+        state["positions"].append(pos)
+    state["cohorts"].append(dict(start=q.start,end=q.end,rows=len(q.rows),pages=q.pages,
+        eligible=eligible,selected=len(selected),not_selected=eligible-len(selected),duplicate_seeds=dupes,
+        coverage=q.status,source="PULLBACK"))
+    rs["duplicates"]+=dupes;rs["done"].append(candidate["key"]);rs["active"]=None
+    return True
+
 def allocate(state,client,cutoff):
     """One initial market sample, then fair alternating follow-up and account requests."""
-    counts=dict(market=0,enrichment=0,account=0)
+    counts=dict(market=0,enrichment=0,account=0,pullback=0)
     before=client.calls;advance_discovery(state,client,cutoff);counts["market"]+=client.calls-before
     while h.can_request(client):
         before=client.calls;enriched=enrich_step(state,client,cutoff);counts["enrichment"]+=client.calls-before
         before=client.calls;worked=work_position_page(state,client,cutoff);counts["account"]+=client.calls-before
-        if enriched or worked:continue
+        reverse_work=False
+        if counts["pullback"]<rev.REVERSE_PAGES_PER_RUN:
+            before=client.calls;reverse_work=reverse_step(state,client,cutoff);counts["pullback"]+=client.calls-before
+        if enriched or worked or reverse_work:continue
         # No eligible follow-up or unresolved account work: sample another market hour if possible.
         before=client.calls;n=len(state["cohorts"])
         advance_discovery(state,client,cutoff);counts["market"]+=client.calls-before
@@ -306,7 +351,7 @@ def enrichment_audit(state):
     per_wallet=Counter(p["seed"]["wallet"] for p in ps)
     return dict(enrolled_wallets=len(anchors),wallet_windows=es.get("windows",0),
         wallet_history_pages=es.get("pages",0),duplicate_seeds_skipped=es.get("duplicate_seeds",0),
-        cursor_pending=es.get("active") is not None,market_entries=len(ps)-len(follow),
+        cursor_pending=es.get("active") is not None,market_entries=sum(p.get("source","MARKET")=="MARKET" for p in ps),
         followup_entries=len(follow),wallets_with_multiple_entries=sum(n>1 for n in per_wallet.values()),
         followup_wallets=len({p["seed"]["wallet"] for p in follow}),
         followup_outcomes=dict(Counter(p["status"] for p in follow)),
@@ -318,7 +363,7 @@ def summarize(state,client,now):
     ps=state["positions"];counts=Counter(p["status"] for p in ps)
     closed=[p for p in ps if p["status"]=="CLOSED"]
     features,audit,research=analyze(state,now)
-    return dict(version="1.7",status="NOT_VALIDATED",live=False,paper_signals=0,smart_proxy="SMART_PROXY_UNAVAILABLE",
+    return dict(version="1.8",status="NOT_VALIDATED",live=False,paper_signals=0,smart_proxy="SMART_PROXY_UNAVAILABLE",
         okx="OFF",madeonsol="OFF",page_size=h.PAGE,budget=h.RPC_BUDGET,as_of_unix=now,
         checkpoint_runs=state["runs"],cohorts=len(state["cohorts"]),cohort_audit=state["cohorts"],
         discovery_pending=state["discovery"] is not None,
@@ -326,10 +371,10 @@ def summarize(state,client,now):
         selected_positions=len(ps),unique_wallets=len({p["seed"]["wallet"] for p in ps}),
         outcomes=dict(counts),reasons=dict(Counter(p["reason"] for p in ps)),
         account_history_pages=sum(p["pages"] for p in ps),observed_closed=h.metrics([p["result"] for p in closed]),
-        feature_rows=len(features),research=research,censoring_audit=audit,enrichment_audit=enrichment_audit(state),providers={"helius":client.report()},
+        feature_rows=len(features),research=research,censoring_audit=audit,enrichment_audit=enrichment_audit(state),reverse_audit=rev.audit(state),providers={"helius":client.report()},
         model_scope="SAMPLED_ACCOUNT_LIFECYCLES_PRIOR_CLOSED_WALLET_FEATURES_ONLY",
         validation="NO_INDEPENDENT_HOLDOUT_NO_EXECUTABLE_FILLS_NO_MTM_DD",
-        selection_limits="FIXED_HOUR_MARKET_AND_ENROLLED_WALLET_FORWARD_SAMPLES; FIRST_10_SUPPORTED_ZERO_BALANCE_BUYS; NOT_WHOLE_MARKET",
+        selection_limits="MARKET_AND_WALLET_FORWARD_PLUS_RETROSPECTIVE_PRICE_ONLY_PULLBACK; FIRST_10_SUPPORTED_ZERO_BALANCE_BUYS; NOT_WHOLE_MARKET",
         max_estimated_credits=641)
 
 def run(state,client,now):
@@ -354,6 +399,8 @@ def main():
     p.add_argument("--pool",default="")
     p.add_argument("--restore",default="")
     p.add_argument("--checkpoint",default="wallet_checkpoint/state.enc")
+    p.add_argument("--collector-csv",default="")
+    p.add_argument("--collector-status",default="NOT_CONFIGURED")
     args=p.parse_args()
     if args.pool and not fs.address(args.pool):p.error("invalid pool")
     secret=os.environ.get("HELIUS_API_KEY","")
@@ -362,13 +409,14 @@ def main():
         if not secret:raise h.Bad("MISSING_CREDENTIALS")
         state=load(args.restore,secret) if args.restore else new_state(now,args.days,args.pool or None)
         if state["pool"]!=(args.pool or None) or state["days"]!=args.days:raise h.Bad("CHECKPOINT_QUERY_MISMATCH")
+        rev.ingest(state,args.collector_csv,now-120,args.collector_status)
         report=run(state,fs.Client("helius",h.RPC_BUDGET,time.monotonic()+660),now)
         save(state,args.checkpoint,secret)
         report["checkpoint"]="SAVED_ENCRYPTED"
         report["resumed"]=bool(args.restore)
     except (h.Bad,OSError,KeyError,TypeError,ValueError):
         # Do not emit exception text that might contain raw checkpoint data or secrets.
-        report=dict(version="1.7",status="NOT_VALIDATED",live=False,checkpoint="NOT_SAVED",blocker="CHECKPOINT_OR_STATE_ERROR")
+        report=dict(version="1.8",status="NOT_VALIDATED",live=False,checkpoint="NOT_SAVED",blocker="CHECKPOINT_OR_STATE_ERROR")
     out=Path("wallet_intelligence_out");out.mkdir(exist_ok=True)
     (out/"report.json").write_text(json.dumps(report,indent=2,allow_nan=False))
     print(json.dumps(report,indent=2,allow_nan=False))
