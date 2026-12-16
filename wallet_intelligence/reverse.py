@@ -74,4 +74,4 @@ def audit(state):
         queued=len(rs["queue"]),active=rs["active"] is not None,windows=len(rs["done"]),pages=rs["pages"],
         duplicate_seeds_skipped=rs["duplicates"],positions=len(ps),wallets=len({p["seed"]["wallet"] for p in ps}),
         outcomes=dict(Counter(p["status"] for p in ps)),window_coverage=dict(Counter(c["coverage"] for c in cs)),
-        policy=POLICY,limitations="MINT_SOL_PRICE_PROXY_NOT_POOL_CANDLES; COLLECTOR_LATE_DATA; NO_RECOVERY_OR_PNL_SELECTION; NOT_UNBIASED")
+        policy="LEGACY_COLLECTOR_OR_HELIUS_STANDALONE; SEE_DISCOVERY_RULE",limitations="PRICE_PROXY; HISTORICAL_ONLY; NO_RECOVERY_OR_PNL_SELECTION; NOT_UNBIASED")

@@ -80,7 +80,7 @@ class Tests(unittest.TestCase):
         out=l.allocate(s,f,NOW+3*h.DAY-120)
         self.assertEqual(f.calls,65)
         self.assertGreater(out["enrichment"],0)
-        self.assertEqual(out["market"]+out["account"]+out["enrichment"],65)
+        self.assertEqual(out["market"]+out["account"]+out["enrichment"]+out["pattern"]+out["pullback"],65)
         self.assertEqual(out["unused"],0)
         self.assertTrue(all(x[1][1]["limit"]==7 for x in f.requests))
     def test_stops_when_eligible_windows_exhausted(self):
@@ -90,7 +90,7 @@ class Tests(unittest.TestCase):
         self.assertLess(f.calls,65)
         self.assertGreater(f.calls,0)
         self.assertEqual(out["unused"],65-f.calls)
-        self.assertEqual(out["market"]+out["account"]+out["enrichment"],f.calls)
+        self.assertEqual(out["market"]+out["account"]+out["enrichment"]+out["pattern"]+out["pullback"],f.calls)
     def test_round_robin_wallets_independent_of_results(self):
         s,t=setup()
         a=dict(t,wallet=addr(12),sig="other")
