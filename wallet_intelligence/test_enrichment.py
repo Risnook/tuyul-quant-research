@@ -86,7 +86,9 @@ class Tests(unittest.TestCase):
     def test_stops_when_eligible_windows_exhausted(self):
         s,t=setup()
         f=Fake([{"data":[]} for _ in range(65)])
-        out=l.allocate(s,f,NOW-120)
+        # Bound observation to one hour after the enrollment so both wallet and
+        # standalone pool windows exhaust before the request budget.
+        out=l.allocate(s,f,t["ts"]//1000+3630)
         self.assertLess(f.calls,65)
         self.assertGreater(f.calls,0)
         self.assertEqual(out["unused"],65-f.calls)
