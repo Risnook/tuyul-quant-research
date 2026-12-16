@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from ml_scanner import scanner as core
 from ml_scanner import entry_timing as timing
+from ml_scanner import early_reversal
 from ml_scanner import okx_source
 from ml_scanner import free_sources as free
 
@@ -284,20 +285,21 @@ def activity_state(p):
     return "ACTIVE_PROXY"
 
 def diversified_ranked(rows,n):
-    """Active age buckets first; unknown activity is fallback, not PASS."""
+    """Active correction tiers first, diversify age within each tier."""
     output=[]
     for state in ("ACTIVE_PROXY","UNKNOWN"):
-        groups={}
-        for p in rows:
-            if p["activity_state"]==state:
-                groups.setdefault(p["pair_age_bucket"],[]).append(p)
-        while groups and len(output)<n:
-            keys=sorted(groups,key=lambda k:(rank(groups[k][0]),k),reverse=True)
-            for k in keys:
-                output.append(groups[k].pop(0))
-                if not groups[k]:del groups[k]
-                if len(output)>=n:break
-        if len(output)>=n:break
+        for stage in sorted(early_reversal.DISCOVERY_ORDER.values(),reverse=True):
+            groups={}
+            for p in rows:
+                if p["activity_state"]==state and p["rank_stage_priority"]==stage:
+                    groups.setdefault(p["pair_age_bucket"],[]).append(p)
+            while groups and len(output)<n:
+                keys=sorted(groups,key=lambda k:(rank(groups[k][0]),k),reverse=True)
+                for k in keys:
+                    output.append(groups[k].pop(0))
+                    if not groups[k]:del groups[k]
+                    if len(output)>=n:break
+            if len(output)>=n:return output
     return output
 
 def gecko_discovery(gecko,errors):
@@ -409,48 +411,11 @@ def legacy_rank(p):
     return (supported,reserve>core.RESERVE,vol>0,feasible,vol)
 
 def reversal_rank(p):
-    """Heuristic prioritization of rolling snapshots, NOT the ML gate or a probability."""
-    def value(k, nonnegative=False):
-        try:
-            v=core.num(p.get(k))
-            return None if nonnegative and v<0 else v
-        except Invalid:
-            return None
-    def clamp(x):return min(1.,max(0.,x))
-    m5=value("discovery_change5m")
-    h1=value("discovery_change1h")
-    vol=value("discovery_volume5m_usd",True)
-    reserve=value("discovery_quote_reserve_proxy",True)
-    buys=value("discovery_buy5m",True)
-    sells=value("discovery_sell5m",True)
-    tx=buys+sells if buys is not None and sells is not None else None
-    share=buys/tx if tx else None
-    # Compounding, not subtraction. Only a rolling endpoint return proxy, not peak drawdown.
-    prior55=(100*((1+h1/100)/(1+m5/100)-1)
-             if h1 is not None and m5 is not None and h1>-100 and m5>-100 else None)
-    correction=0.
-    if prior55 is not None and prior55<0:
-        depth=-prior55
-        correction=30*clamp(depth/15)*clamp((95-depth)/30)
-    recovery=0.
-    if m5 is not None:
-        # Prefer modest recovery rather than chasing an already large pump.
-        if m5>=0:recovery=20*clamp((m5+2)/5)*clamp((30-m5)/15)
-        else:recovery=8*clamp((m5+8)/8)
-    parts={"correction":correction,"recovery":recovery,
-           "buyer_count_share":15*clamp((share-.45)/.25) if share is not None else 0.,
-           "volume_usd":15*clamp(vol/15000) if vol is not None else 0.,
-           "quote_reserve_proxy":10*clamp(reserve/core.RESERVE) if reserve is not None else 0.,
-           "activity":5*clamp(tx/25) if tx is not None else 0.,
-           "flow_coverage_proxy":5. if tx is not None and 0<tx<100 else 0.}
-    missing=[k for k,v in (("m5",m5),("h1",h1),("volume5m",vol),("quote_reserve",reserve),("buys5m",buys),("sells5m",sells)) if v is None]
-    return {"rank_score":round(sum(parts.values()),6),"rank_components":{k:round(v,6) for k,v in parts.items()},
-            "rank_prior55m_return_pct":prior55,"rank_buy_count_share5m":share,
-            "rank_tx5m":tx,"rank_missing":missing,"rank_type":"HEURISTIC_NOT_ML"}
+    return early_reversal.discovery_rank(p,core.RESERVE)
 
 def rank(p):
-    score=reversal_rank(p)["rank_score"]
-    return (score,legacy_rank(p))
+    result=reversal_rank(p)
+    return (result["rank_stage_priority"],result["rank_score"],legacy_rank(p))
 
 def shortlist(pools,limit,manual=False):
     # One representative per mint. Keep all discovery scores for audit.
@@ -585,7 +550,9 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None,okx_enabled=False,
     # The original ML result is never overwritten by final diagnostic refresh.
     gecko.budget=total_budget
     eligible=[x for x in rows if x.get("reason")!="reserve" and x.get("activity_state")!="INACTIVE_PROXY"]
-    priority=sorted(eligible,key=timing.refresh_priority,reverse=True)
+    priority_now=time.time()
+    priority=sorted((r for r in eligible if early_reversal.refresh_priority(r,priority_now)[0]>=3),
+                    key=lambda r:early_reversal.refresh_priority(r,priority_now),reverse=True)
     refresh_attempts=0
     refresh_success=0
     for row in priority[:refresh_count]:
@@ -658,14 +625,16 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None,okx_enabled=False,
         timing.mark_freshness(row,now)
         # Retain historical phase in the audit, but never present stale phase as current.
         row["timing_current_phase"]=row["timing_phase"] if row["timing_freshness"]=="WITHIN_240S" else "NOT_CHECKED"
-    watchlist=sorted(eligible,key=lambda r:(r["timing_freshness"]=="WITHIN_240S",
-        timing.PHASE_ORDER.get(r["timing_current_phase"],0),timing.refresh_priority(r)),reverse=True)[:10]
+    for row in rows:
+        row["early_reversal_stage"],row["early_reversal_priority"]=early_reversal.watch_stage(row,now)
+    watchlist=sorted((r for r in eligible if r["early_reversal_priority"]>=3),
+                     key=lambda r:early_reversal.watch_priority(r,now),reverse=True)[:10]
     matches=[x for x in rows if x["status"]=="WATCH_PROVISIONAL"]
     for x in matches:
         x["snapshot_age_at_finish_sec"]=round(now-core.timestamp(x["window_end_utc"]),1)
         x["freshness_at_finish"]="WITHIN_240S" if x["snapshot_age_at_finish_sec"]<=240 else "STALE_RECHECK"
     matches.sort(key=lambda x:(x["freshness_at_finish"]=="WITHIN_240S",x["level"]=="V3_STRICT",x["volume_sol5m"]),reverse=True)
-    report={"version":"1.8","source":[DEX,GECKO,RPC,PUMPDATA]+([free.MADE_HOST,free.HELIUS_HOST] if free_enabled else []),"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
+    report={"version":"1.9","source":[DEX,GECKO,RPC,PUMPDATA]+([free.MADE_HOST,free.HELIUS_HOST] if free_enabled else []),"finished_utc":core.utc(now),"mode":"READ_ONLY_LIVE_OFF",
             "raw_discovery":raw,"seed_mints":seeds,"unique_pools":len(pools),"unique_mints":len({p["ca"] for p in pools.values()}),
             "selected":len(selected),"ranked_mints":len(ranking_audit),"ranking_audit":ranking_audit,
             "discovery_source_coverage":source_coverage,
@@ -674,10 +643,13 @@ def scan(limit,cap,chart_limit,supplied=None,extra_mints=None,okx_enabled=False,
                 "chart_or_full":dict(Counter(p["pair_age_bucket"] for p in rows if p["stage"] in ("CHART","FULL"))),
                 "full":dict(Counter(p["pair_age_bucket"] for p in rows if p["stage"]=="FULL"))},
             "activity_proxy_coverage":dict(Counter(p["activity_state"] for p in ranking_audit)),
+            "early_reversal":{"ranking":"EXPERIMENTAL_ANTI_FOMO_NOT_ML",
+                "stage_counts":dict(Counter(r["early_reversal_stage"] for r in rows)),
+                "priority_watchlist_count":len(watchlist),"excluded_from_priority_count":len(rows)-len(watchlist)},
             "entry_timing":{"phase_counts":dict(Counter(p["timing_current_phase"] for p in rows)),
                 "refresh_attempts":refresh_attempts,"refresh_fetched":refresh_success,
                 "reserved_gecko_calls":2*refresh_count,"gecko_total_budget":total_budget,
-                "watchlist":[{k:v for k,v in p.items() if k.startswith("timing_") or k.startswith("anchor_") or k.startswith("okx_") or k.startswith("free_") or k in ("name","ca","pool","chart","level","status","reason","entry_formula_status","liquidity_usd","market_cap_usd","discovery_volume5m_usd")} for p in watchlist],
+                "watchlist":[{k:v for k,v in p.items() if k.startswith("timing_") or k.startswith("anchor_") or k.startswith("okx_") or k.startswith("free_") or k.startswith("early_reversal_") or k in ("rank_stage","rank_stage_priority","name","ca","pool","chart","level","status","reason","entry_formula_status","liquidity_usd","market_cap_usd","discovery_volume5m_usd")} for p in watchlist],
                 "smart_proxy":"UNAVAILABLE","parent_gates":"NOT_CHECKED","paper_signals":0},
             "ranking_lanes":{lane:{"selected":sum(p["rank_lane"]==lane for p in selected),
                 "chart_or_full":sum(x.get("rank_lane")==lane and x["stage"] in ("CHART","FULL") for x in rows),

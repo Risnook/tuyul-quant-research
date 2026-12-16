@@ -1,4 +1,4 @@
-name: TUYUL ML Screener V1.8
+name: TUYUL ML Screener V1.9
 on:
   workflow_dispatch:
     inputs:
